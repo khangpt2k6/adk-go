@@ -56,8 +56,10 @@
 //		return result, err // not clipped
 //	}
 //
-// The error that redact returns has to wrap the original one. Otherwise ADK does
-// not recognize the error of a panic, and the model gets its value and stack.
+// For a failed call, redact has to return an error with the redacted text and an
+// Unwrap method that returns the original error. With fmt.Errorf and %w, the
+// original text would be back. Without the original error, ADK does not recognize
+// a panic, and the model gets its value and stack.
 //
 // ADK Go runs no after-tool callbacks for a tool that is a node of a workflow,
 // for what a streaming tool sends in live mode, and for the answer of a
