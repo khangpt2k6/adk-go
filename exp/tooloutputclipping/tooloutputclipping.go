@@ -38,14 +38,22 @@
 //
 // ADK stops at the first after-tool callback that returns a result or an error.
 // So the plugin does not clip a result that another after-tool callback returns,
-// and when it clips one, the callbacks of later plugins and of the agent do not
-// run. Register it after the plugins that need to see every result, or results
-// in full.
+// and when it clips one, the after-tool callbacks of later plugins and of the
+// agent do not run. Register it after the plugins that need to see every result,
+// or results in full.
 //
-// For the same reason, a callback that redacts results cannot work next to the
-// plugin: a result is either redacted or clipped. To have both, do not register
-// the plugin, but call its [plugin.Plugin.AfterToolCallback] from the callback
-// that redacts, with the redacted result. Then the artifact is redacted too.
+// Redact results before they are clipped. Later, the artifact still has the full
+// text, and part of a secret can be left next to a marker. A callback that
+// returns redacted results keeps the plugin from running, so do not register the
+// plugin then, but call it from that callback:
+//
+//	func redactAndClip(ctx agent.Context, t tool.Tool, args, result map[string]any, err error) (map[string]any, error) {
+//		result, err = redact(result, err)
+//		if clipped, clippedErr := p.AfterToolCallback()(ctx, t, args, result, err); clipped != nil || clippedErr != nil {
+//			return clipped, clippedErr
+//		}
+//		return result, err // within the limit
+//	}
 //
 // ADK Go runs no after-tool callbacks for a tool that is a node of a workflow,
 // for what a streaming tool sends in live mode, and for the answer of a
@@ -142,8 +150,8 @@ type Config struct {
 	// "_clipped_hint". If the call failed, the note is at the end of the error
 	// instead. A result that cannot be saved is clipped without them.
 	//
-	// A Claude model does not get the note with a result that has a "content"
-	// field, because model/anthropicmodel sends only that field.
+	// A Claude model does not get the note with a result that has text or a list
+	// under "content", because model/anthropicmodel sends nothing else of it.
 	//
 	// The name has the function call ID in it. With a model that uses an ID
 	// again, the name in an older result leads to the newer one.
@@ -236,7 +244,7 @@ func (c *clipper) afterTool(ctx agent.Context, t tool.Tool, _, result map[string
 		// adk-python they do not matter.
 		text = c.clipError(text, reference)
 		if err != nil {
-			// Telemetry still gets the type of the tool's error.
+			// The error.type in telemetry stays that of the tool's error.
 			return nil, errortype.With(&clippedError{text, err}, errortype.Attribute(err).Value.AsString())
 		}
 		return map[string]any{"error": text}, nil
@@ -458,6 +466,8 @@ func (c *clipper) preview(result map[string]any, full string, reference map[stri
 	const outputField = `,"output":`
 	out := map[string]any{"clipped": true, "original_chars": utf8.RuneCountInString(full)}
 	maps.Copy(out, reference)
+	// adk-python leaves out is_error, but model/anthropicmodel reads it as it
+	// reads isError.
 	for _, k := range []string{"status", "error", "error_message", "isError", "is_error"} {
 		v, ok := result[k]
 		if !ok || jsonLen(v) > 256 {
@@ -531,7 +541,8 @@ func fileNamePart(s string, maxLen int) string {
 	return cmp.Or(safe, "tool")
 }
 
-// jsonLen returns how many characters v, a decoded JSON value, takes as JSON.
+// jsonLen returns how many characters v takes as JSON. v has to be part of a
+// value that was encoded or decoded before.
 func jsonLen(v any) int {
 	s, _ := encodeJSON(v) // cannot fail for such a value
 	return utf8.RuneCountInString(s)

@@ -145,11 +145,7 @@ func TestName(t *testing.T) {
 		{"", tooloutputclipping.DefaultName},
 		{"custom", "custom"},
 	} {
-		p, err := tooloutputclipping.New(tooloutputclipping.Config{Name: tc.name})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := p.Name(); got != tc.want {
+		if got := newPlugin(t, tooloutputclipping.Config{Name: tc.name}).Name(); got != tc.want {
 			t.Errorf("New(Name: %q).Name() = %q, want %q", tc.name, got, tc.want)
 		}
 	}
@@ -161,10 +157,7 @@ func TestNewCopiesToolNames(t *testing.T) {
 	names := []string{"search"}
 	backing := []string{"fetch", "a", "b"}
 	excluded := backing[:1]
-	p, err := tooloutputclipping.New(tooloutputclipping.Config{MaxChars: 100, ToolNames: names, ExcludedToolNames: excluded})
-	if err != nil {
-		t.Fatal(err)
-	}
+	p := newPlugin(t, tooloutputclipping.Config{MaxChars: 100, ToolNames: names, ExcludedToolNames: excluded})
 	if diff := cmp.Diff([]string{"fetch", "a", "b"}, backing); diff != "" {
 		t.Errorf("New() wrote to the array of ExcludedToolNames (-want +got):\n%s", diff)
 	}
@@ -637,10 +630,11 @@ func TestClipsLongError(t *testing.T) {
 	const hint = "\nFull output saved to artifact 'clipped_search_call-1.json'. Use an artifact tool to inspect it if needed."
 	for _, tc := range []struct {
 		cfg  tooloutputclipping.Config
+		err  error
 		want string
 	}{
-		{tooloutputclipping.Config{MaxChars: 100, Strategy: tooloutputclipping.Tail}, clippedChars(960, 1000) + digits[960:]},
-		{tooloutputclipping.Config{MaxChars: 400, SaveToArtifact: true}, digits[:116] + clippedChars(767, 1000) + digits[883:] + hint},
+		{tooloutputclipping.Config{MaxChars: 100, Strategy: tooloutputclipping.Tail}, errors.New(digits), clippedChars(960, 1000) + digits[960:]},
+		{tooloutputclipping.Config{MaxChars: 400, SaveToArtifact: true}, errortype.With(errors.New(digits), "QUOTA"), digits[:116] + clippedChars(767, 1000) + digits[883:] + hint},
 	} {
 		artifacts := artifactsIn(artifact.InMemoryService())
 		ctx := toolContext(t, artifacts, "call-1")
@@ -652,19 +646,14 @@ func TestClipsLongError(t *testing.T) {
 			t.Errorf("clipped error result takes %d characters, want all of %d", n, tc.cfg.MaxChars)
 		}
 
-		p, err := tooloutputclipping.New(tc.cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		toolErr := errors.New(digits)
-		got, err = p.AfterToolCallback()(ctx, namedTool("search"), nil, map[string]any{"rows": 1}, toolErr)
-		if got != nil || !errors.Is(err, toolErr) {
+		got, err := newPlugin(t, tc.cfg).AfterToolCallback()(ctx, namedTool("search"), nil, map[string]any{"rows": 1}, tc.err)
+		if got != nil || !errors.Is(err, tc.err) {
 			t.Fatalf("MaxChars %d: AfterToolCallback() = %v, %v, want no result and an error that wraps the tool's", tc.cfg.MaxChars, got, err)
 		}
 		if diff := cmp.Diff(tc.want, err.Error()); diff != "" {
 			t.Errorf("MaxChars %d: text of the error mismatch (-want +got):\n%s", tc.cfg.MaxChars, diff)
 		}
-		if got, want := errortype.Attribute(err), errortype.Attribute(toolErr); got != want {
+		if got, want := errortype.Attribute(err), errortype.Attribute(tc.err); got != want {
 			t.Errorf("MaxChars %d: type of the error in telemetry = %v, want %v", tc.cfg.MaxChars, got, want)
 		}
 		if tc.cfg.SaveToArtifact {
@@ -942,24 +931,36 @@ func TestRunnerKeepsStructuredAnswer(t *testing.T) {
 	}
 }
 
-// ADK stops at the first callback that returns a result, so one that redacts has
-// to call the plugin for the result to be redacted and clipped.
+// The callback from the package comment redacts every outcome of a call, and what
+// the artifacts have.
 func TestRunnerRedactsAndClips(t *testing.T) {
-	clip := newPlugin(t, tooloutputclipping.Config{MaxChars: 400, SaveToArtifact: true}).AfterToolCallback()
-	redactAndClip := func(ctx agent.Context, tl tool.Tool, args, result map[string]any, toolErr error) (map[string]any, error) {
+	redact := func(result map[string]any, err error) (map[string]any, error) {
+		if err != nil {
+			return nil, errors.New(strings.ReplaceAll(err.Error(), "hunter2", "***"))
+		}
 		redacted := maps.Clone(result)
 		if text, ok := result["text"].(string); ok {
 			redacted["text"] = strings.ReplaceAll(text, "hunter2", "***")
 		}
-		if clipped, err := clip(ctx, tl, args, redacted, toolErr); clipped != nil || err != nil {
-			return clipped, err
-		}
 		return redacted, nil
 	}
+	p := newPlugin(t, tooloutputclipping.Config{MaxChars: 400, SaveToArtifact: true})
+	redactAndClip := func(ctx agent.Context, t tool.Tool, args, result map[string]any, err error) (map[string]any, error) {
+		result, err = redact(result, err)
+		if clipped, clippedErr := p.AfterToolCallback()(ctx, t, args, result, err); clipped != nil || clippedErr != nil {
+			return clipped, clippedErr
+		}
+		return result, err
+	}
 	model := &testutil.MockModel{Responses: []*genai.Content{
-		functionCalls(&genai.FunctionCall{ID: "call-1", Name: "short"}, &genai.FunctionCall{ID: "call-2", Name: "long"}),
-		functionCalls(&genai.FunctionCall{ID: "call-3", Name: "load_artifacts", Args: map[string]any{
-			"artifact_names": []any{"clipped_long_call-2.json"},
+		functionCalls(
+			&genai.FunctionCall{ID: "call-1", Name: "short"},
+			&genai.FunctionCall{ID: "call-2", Name: "long"},
+			&genai.FunctionCall{ID: "call-3", Name: "short_error"},
+			&genai.FunctionCall{ID: "call-4", Name: "long_error"},
+		),
+		functionCalls(&genai.FunctionCall{ID: "call-5", Name: "load_artifacts", Args: map[string]any{
+			"artifact_names": []any{"clipped_long_call-2.json", "clipped_long_error_call-4.json"},
 		}}),
 		genai.NewContentFromText("done", genai.RoleModel),
 	}}
@@ -968,22 +969,19 @@ func TestRunnerRedactsAndClips(t *testing.T) {
 		Tools: []tool.Tool{
 			newTool(t, "short", map[string]any{"text": "hunter2"}, nil),
 			newTool(t, "long", map[string]any{"text": "hunter2" + digits}, nil),
+			newTool(t, "short_error", nil, errors.New("hunter2")),
+			newTool(t, "long_error", nil, errors.New("hunter2"+digits)),
 			loadartifactstool.New(),
 		},
 		AfterToolCallbacks: []llmagent.AfterToolCallback{redactAndClip},
 	})
 
-	sent := model.Requests[1].Contents
-	parts := sent[len(sent)-1].Parts
-	if diff := cmp.Diff(map[string]any{"text": "***"}, parts[0].FunctionResponse.Response); diff != "" {
-		t.Errorf("short result mismatch (-want +got):\n%s", diff)
-	}
-	if text, _ := parts[1].FunctionResponse.Response["text"].(string); !strings.HasPrefix(text, "***0123") || !strings.Contains(text, "[clipped ") {
-		t.Errorf("long result has text = %q, want it redacted and clipped", text)
-	}
-	loaded := model.Requests[2].Contents
-	if got, want := loaded[len(loaded)-1].Parts[1].Text, toJSON(t, map[string]any{"text": "***" + digits}); got != want {
-		t.Errorf("artifact = %q, want %q", got, want)
+	// The last request has the four outcomes and the two artifacts.
+	sent := toJSON(t, model.Requests[2].Contents)
+	for text, want := range map[string]int{"hunter2": 0, "***": 6, "[clipped ": 2, "***" + digits: 2} {
+		if got := strings.Count(sent, text); got != want {
+			t.Errorf("the model got %.12q %d times, want %d", text, got, want)
+		}
 	}
 }
 
