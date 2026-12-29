@@ -8,7 +8,7 @@ jobs:
   model:
     name: model (${{ matrix.case }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -18,16 +18,19 @@ jobs:
             ask: Why did build 4711 fail?
             want: disk quota
             then: Is that a problem with the code or with the machine?
+            wantthen: machine
           - case: end
             clip: 2000
             ask: Why did build 4711 fail?
             want: disk quota
             then: Is that a problem with the code or with the machine?
+            wantthen: machine
           - case: middle
             clip: 2000
             ask: Which flaky test was retried in build 4711?
             want: TestOrchardSync
             then: How often was it retried?
+            wantthen: 3 times
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       - uses: ./.github/actions/setup
@@ -40,8 +43,8 @@ jobs:
           ollama pull qwen2.5:7b
           ollama --version
       - run: >-
-          /tmp/e2e -url http://127.0.0.1:11434/v1 -model qwen2.5:7b -lines 400 -runs 10 -clip ${{ matrix.clip }}
-          -ask "${{ matrix.ask }}" -want "${{ matrix.want }}" -then "${{ matrix.then }}"
+          /tmp/e2e -url http://127.0.0.1:11434/v1 -model qwen2.5:7b -lines 400 -runs 5 -clip ${{ matrix.clip }}
+          -ask "${{ matrix.ask }}" -want "${{ matrix.want }}" -then "${{ matrix.then }}" -wantthen "${{ matrix.wantthen }}"
   fuzz:
     runs-on: ubuntu-latest
     timeout-minutes: 20

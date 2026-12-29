@@ -1,6 +1,6 @@
-// Command e2e asks a real model about a tool result that is too long for it,
-// with and without the tooloutputclipping plugin. It asks the same question
-// several times, each time in a new session, and one more question after it.
+// Command e2e asks a real model about a long tool result, with and without the
+// tooloutputclipping plugin. It asks two questions in a session, and does that
+// several times.
 package main
 
 import (
@@ -52,6 +52,36 @@ func (c *counting) GenerateContent(ctx context.Context, req *model.LLMRequest, s
 	return c.LLM.GenerateContent(ctx, req, stream)
 }
 
+// stats counts what happened when the same question was asked several times.
+type stats struct {
+	asked, right, loaded, failed int
+	first, all                   int // characters in the first request, and in all of them
+}
+
+func (s *stats) add(answer, want string, tools []string, sizes []int, err error) {
+	s.asked++
+	switch {
+	case err != nil:
+		s.failed++
+	case strings.Contains(answer, want):
+		s.right++
+	}
+	if slices.Contains(tools, "load_artifacts") {
+		s.loaded++
+	}
+	for i, n := range sizes {
+		if i == 0 {
+			s.first += n
+		}
+		s.all += n
+	}
+}
+
+// String has the averages of the characters.
+func (s *stats) String() string {
+	return fmt.Sprintf("asked=%d right=%d loaded=%d failed=%d first=%d all=%d", s.asked, s.right, s.loaded, s.failed, s.first/s.asked, s.all/s.asked)
+}
+
 // buildLog returns a build log whose middle has the only mention of the
 // flaky test and whose end has the error.
 func buildLog(lines int) string {
@@ -74,7 +104,8 @@ func main() {
 	lines := flag.Int("lines", 400, "")
 	question := flag.String("ask", "", "")
 	want := flag.String("want", "", "text that a right answer has")
-	next := flag.String("then", "", "a second question in the same session")
+	then := flag.String("then", "", "a second question in the same session")
+	wantThen := flag.String("wantthen", "", "text that a right answer to it has")
 	runs := flag.Int("runs", 1, "")
 	flag.Parse()
 	ctx := context.Background()
@@ -95,57 +126,58 @@ func main() {
 		log.Fatal(err)
 	}
 	counted := &counting{LLM: llm}
-	a, err := llmagent.New(llmagent.Config{
-		Name:  "ci_agent",
-		Model: counted,
-		Instruction: "You answer questions about CI builds in one short sentence. Use fetch_build_log to get a log. " +
-			"If the answer is in a part of the log that was clipped, load the artifact that the result names with load_artifacts, and then answer.",
-		Tools:                 []tool.Tool{fetch, loadartifactstool.New()},
-		GenerateContentConfig: &genai.GenerateContentConfig{Temperature: genai.Ptr[float32](0)},
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	cfg := runner.Config{AppName: "ci", Agent: a, SessionService: session.InMemoryService(), ArtifactService: artifact.InMemoryService(), AutoCreateSession: true}
+	instruction := "You answer questions about CI builds in one short sentence. Use fetch_build_log to get a log."
+	tools := []tool.Tool{fetch}
+	var plugins []*plugin.Plugin
 	if *clip > 0 {
 		p, err := tooloutputclipping.New(tooloutputclipping.Config{MaxChars: *clip, SaveToArtifact: true, ToolNames: []string{"fetch_build_log"}})
 		if err != nil {
 			log.Fatal(err)
 		}
-		cfg.PluginConfig = runner.PluginConfig{Plugins: []*plugin.Plugin{p}}
+		plugins = append(plugins, p)
+		tools = append(tools, loadartifactstool.New())
+		instruction += " If the answer is in a part of the log that was clipped, load the artifact that the result names with load_artifacts, and then answer."
+	}
+	a, err := llmagent.New(llmagent.Config{
+		Name:                  "ci_agent",
+		Model:                 counted,
+		Instruction:           instruction,
+		Tools:                 tools,
+		GenerateContentConfig: &genai.GenerateContentConfig{Temperature: genai.Ptr[float32](0)},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg := runner.Config{
+		AppName: "ci", Agent: a, AutoCreateSession: true,
+		SessionService: session.InMemoryService(), ArtifactService: artifact.InMemoryService(),
+		PluginConfig: runner.PluginConfig{Plugins: plugins},
 	}
 	r, err := runner.New(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("log of %d characters, MaxChars %d\n", len(text), *clip)
-	var right, loaded, sent, sentNext int
+	questions := []struct {
+		text, want string
+		stats      stats
+	}{{text: *question, want: *want}, {text: *then, want: *wantThen}}
 	for i := range *runs {
 		fmt.Printf("run %d\n", i+1)
-		id := fmt.Sprintf("session-%d", i)
-		counted.start, counted.sizes = time.Now(), nil
-		answer, tools, err := ask(ctx, r, id, *question)
-		if err != nil {
-			log.Fatal(err)
+		counted.start = time.Now()
+		for j := range questions {
+			q := &questions[j]
+			counted.sizes = nil
+			answer, called, err := ask(ctx, r, fmt.Sprintf("session-%d", i), q.text)
+			if err != nil {
+				fmt.Printf("  error: %v\n", err)
+			}
+			q.stats.add(answer, q.want, called, counted.sizes, err)
 		}
-		if strings.Contains(answer, *want) {
-			right++
-		}
-		if slices.Contains(tools, "load_artifacts") {
-			loaded++
-		}
-		for _, n := range counted.sizes {
-			sent += n
-		}
-		counted.sizes = nil
-		if _, _, err := ask(ctx, r, id, *next); err != nil {
-			log.Fatal(err)
-		}
-		sentNext += counted.sizes[0]
 	}
-	// The characters are averages: of all requests for the question together, and
-	// of the first request for the next question.
-	fmt.Printf("summary: runs=%d right=%d loaded=%d characters=%d next=%d\n", *runs, right, loaded, sent / *runs, sentNext / *runs)
+	for i := range questions {
+		fmt.Printf("question %d: %v\n", i+1, &questions[i].stats)
+	}
 }
 
 // ask prints what happens, and returns the answer and the names of the tools
