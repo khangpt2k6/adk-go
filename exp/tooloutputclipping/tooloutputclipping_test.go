@@ -1,0 +1,769 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package tooloutputclipping_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/google/go-cmp/cmp"
+	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/exp/tooloutputclipping"
+	artifactinternal "google.golang.org/adk/v2/internal/artifact"
+	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/testutil"
+	"google.golang.org/adk/v2/internal/toolinternal"
+	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/loadartifactstool"
+)
+
+// digits is a text of 1,000 characters in which every kept part can be told
+// from its neighbors.
+var digits = strings.Repeat("0123456789", 100)
+
+// clippedChars and clippedItems are the markers the plugin leaves in a string
+// and in a list.
+func clippedChars(clipped, original int) string {
+	return fmt.Sprintf("... [clipped %d chars; original %d chars] ...", clipped, original)
+}
+
+func clippedItems(clipped, original int) string {
+	return fmt.Sprintf("... [clipped %d items; original %d items] ...", clipped, original)
+}
+
+// rows returns n strings of 8 characters: row_0000, row_0001 and so on.
+func rows(n int) []any {
+	out := make([]any, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("row_%04d", i)
+	}
+	return out
+}
+
+func toJSON(t *testing.T, v any) string {
+	t.Helper()
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+func chars(t *testing.T, v any) int {
+	t.Helper()
+	return utf8.RuneCountInString(toJSON(t, v))
+}
+
+type namedTool string
+
+func (n namedTool) Name() string      { return string(n) }
+func (namedTool) Description() string { return "" }
+func (namedTool) IsLongRunning() bool { return false }
+
+func toolContext(t *testing.T, artifacts agent.Artifacts, callID string) agent.Context {
+	t.Helper()
+	ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Artifacts: artifacts})
+	return agent.NewToolContext(ic, callID, nil, nil)
+}
+
+// afterTool runs the plugin built from cfg on the outcome of a call of
+// toolName. It returns the result the plugin puts in its place, or nil if the
+// plugin leaves the call alone.
+func afterTool(t *testing.T, ctx agent.Context, cfg tooloutputclipping.Config, toolName string, result map[string]any, toolErr error) map[string]any {
+	t.Helper()
+	p, err := tooloutputclipping.New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	got, err := p.AfterToolCallback()(ctx, namedTool(toolName), nil, result, toolErr)
+	if err != nil {
+		t.Fatalf("AfterToolCallback() error = %v, want nil", err)
+	}
+	return got
+}
+
+func TestNewRejectsInvalidConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  tooloutputclipping.Config
+		want string
+	}{
+		{"negative MaxChars", tooloutputclipping.Config{MaxChars: -1}, "MaxChars"},
+		{"unknown strategy", tooloutputclipping.Config{Strategy: "middle"}, "Strategy"},
+		{"negative HeadRatio", tooloutputclipping.Config{HeadRatio: -0.1}, "HeadRatio"},
+		{"HeadRatio of one", tooloutputclipping.Config{HeadRatio: 1}, "HeadRatio"},
+		{"HeadRatio that is not a number", tooloutputclipping.Config{HeadRatio: math.NaN()}, "HeadRatio"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := tooloutputclipping.New(tc.cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("New() error = %v, want one that names %s", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestName(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"", tooloutputclipping.DefaultName},
+		{"custom", "custom"},
+	} {
+		p, err := tooloutputclipping.New(tooloutputclipping.Config{Name: tc.name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.Name(); got != tc.want {
+			t.Errorf("New(Name: %q).Name() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// What the caller does with its slices after New must not change the plugin,
+// which may be in use by then, and New must not write to them.
+func TestNewCopiesToolNames(t *testing.T) {
+	names := []string{"search"}
+	backing := []string{"fetch", "a", "b"}
+	excluded := backing[:1]
+	p, err := tooloutputclipping.New(tooloutputclipping.Config{MaxChars: 100, ToolNames: names, ExcludedToolNames: excluded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]string{"fetch", "a", "b"}, backing); diff != "" {
+		t.Errorf("New() wrote to the array of ExcludedToolNames (-want +got):\n%s", diff)
+	}
+	names[0], excluded[0] = "fetch", "search"
+	got, err := p.AfterToolCallback()(toolContext(t, nil, "call-1"), namedTool("search"), nil, map[string]any{"log": digits}, nil)
+	if got == nil || err != nil {
+		t.Errorf("AfterToolCallback() = %v, %v, want search still clipped", got, err)
+	}
+}
+
+func TestLeavesCallAlone(t *testing.T) {
+	long := map[string]any{"log": digits}
+	for _, tc := range []struct {
+		name   string
+		cfg    tooloutputclipping.Config
+		tool   string
+		result map[string]any
+		err    error
+	}{
+		{
+			name:   "result within the default of 20,000 characters",
+			result: map[string]any{"log": strings.Repeat("a", 20_000-len(`{"log":""}`))},
+		},
+		{
+			name:   "result of exactly MaxChars characters",
+			cfg:    tooloutputclipping.Config{MaxChars: 1000 + len(`{"log":""}`)},
+			result: long,
+		},
+		{
+			name:   "result within MaxChars characters but not bytes",
+			cfg:    tooloutputclipping.Config{MaxChars: 100},
+			result: map[string]any{"log": strings.Repeat("日", 90)},
+		},
+		{
+			name: "no result",
+			cfg:  tooloutputclipping.Config{MaxChars: 100},
+		},
+		{
+			name:   "result that JSON cannot hold",
+			cfg:    tooloutputclipping.Config{MaxChars: 100},
+			result: map[string]any{"log": digits, "done": make(chan int)},
+		},
+		{
+			name:   "tool that is not in ToolNames",
+			cfg:    tooloutputclipping.Config{MaxChars: 100, ToolNames: []string{"fetch"}},
+			result: long,
+		},
+		{
+			name:   "tool in ExcludedToolNames",
+			cfg:    tooloutputclipping.Config{MaxChars: 100, ToolNames: []string{"search"}, ExcludedToolNames: []string{"search"}},
+			result: long,
+		},
+		{
+			name:   "set_model_response, whose result is the agent's answer",
+			cfg:    tooloutputclipping.Config{MaxChars: 100, ToolNames: []string{"set_model_response"}},
+			tool:   "set_model_response",
+			result: long,
+		},
+		{
+			name:   "load_artifacts, which reads its result back",
+			cfg:    tooloutputclipping.Config{MaxChars: 100},
+			tool:   "load_artifacts",
+			result: map[string]any{"artifact_names": rows(100)},
+		},
+		{
+			name: "short error",
+			cfg:  tooloutputclipping.Config{MaxChars: 100},
+			err:  errors.New("no such file"),
+		},
+		{
+			// The model is told only that the tool failed, so there is
+			// nothing long to clip, and the panic value and stack must not
+			// reach the model in clipped form either.
+			name: "panic with a long stack",
+			cfg:  tooloutputclipping.Config{MaxChars: 100},
+			err:  toolinternal.NewPanicError("search", "boom", []byte(digits)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			toolName := tc.tool
+			if toolName == "" {
+				toolName = "search"
+			}
+			if got := afterTool(t, toolContext(t, nil, "call-1"), tc.cfg, toolName, tc.result, tc.err); got != nil {
+				t.Errorf("AfterToolCallback() = %v, want nil", got)
+			}
+		})
+	}
+}
+
+func TestClip(t *testing.T) {
+	type page struct {
+		URL  string `json:"url"`
+		Text string `json:"text"`
+	}
+	for _, tc := range []struct {
+		name   string
+		cfg    tooloutputclipping.Config
+		result map[string]any
+		want   map[string]any
+	}{
+		{
+			name:   "keeps both ends of a string",
+			cfg:    tooloutputclipping.Config{MaxChars: 100},
+			result: map[string]any{"log": digits},
+			want:   map[string]any{"log": digits[:21] + clippedChars(958, 1000) + digits[979:]},
+		},
+		{
+			name:   "keeps the head of a string",
+			cfg:    tooloutputclipping.Config{MaxChars: 100, Strategy: tooloutputclipping.Head},
+			result: map[string]any{"log": digits},
+			want:   map[string]any{"log": digits[:42] + clippedChars(958, 1000)},
+		},
+		{
+			name:   "keeps the tail of a string",
+			cfg:    tooloutputclipping.Config{MaxChars: 100, Strategy: tooloutputclipping.Tail},
+			result: map[string]any{"log": digits},
+			want:   map[string]any{"log": clippedChars(958, 1000) + digits[958:]},
+		},
+		{
+			name:   "divides a string by HeadRatio",
+			cfg:    tooloutputclipping.Config{MaxChars: 100, HeadRatio: 0.8},
+			result: map[string]any{"log": digits},
+			want:   map[string]any{"log": digits[:33] + clippedChars(958, 1000) + digits[991:]},
+		},
+		{
+			name:   "gives each end at least one character",
+			cfg:    tooloutputclipping.Config{MaxChars: 60, HeadRatio: 0.01},
+			result: map[string]any{"log": digits},
+			want:   map[string]any{"log": digits[:1] + clippedChars(998, 1000) + digits[999:]},
+		},
+		{
+			name:   "counts characters, not bytes",
+			cfg:    tooloutputclipping.Config{MaxChars: 100},
+			result: map[string]any{"log": strings.Repeat("日", 1000)},
+			want:   map[string]any{"log": strings.Repeat("日", 21) + clippedChars(958, 1000) + strings.Repeat("日", 21)},
+		},
+		{
+			name:   "counts a character that JSON escapes as its escape",
+			cfg:    tooloutputclipping.Config{MaxChars: 100},
+			result: map[string]any{"log": strings.Repeat(`"`, 1000)},
+			want:   map[string]any{"log": strings.Repeat(`"`, 10) + clippedChars(979, 1000) + strings.Repeat(`"`, 11)},
+		},
+		{
+			name:   "counts a character that only HTML escapes as one",
+			cfg:    tooloutputclipping.Config{MaxChars: 100},
+			result: map[string]any{"log": strings.Repeat("<", 1000)},
+			want:   map[string]any{"log": strings.Repeat("<", 21) + clippedChars(958, 1000) + strings.Repeat("<", 21)},
+		},
+		{
+			name:   "marks a string that has no room for the full marker",
+			cfg:    tooloutputclipping.Config{MaxChars: 20},
+			result: map[string]any{"log": digits},
+			want:   map[string]any{"log": "012...6789"},
+		},
+		{
+			name:   "keeps short fields next to a long one",
+			cfg:    tooloutputclipping.Config{MaxChars: 120},
+			result: map[string]any{"status": "ok", "count": 3, "log": digits},
+			want:   map[string]any{"status": "ok", "count": 3.0, "log": digits[:19] + clippedChars(962, 1000) + digits[981:]},
+		},
+		{
+			name:   "divides the room between long fields",
+			cfg:    tooloutputclipping.Config{MaxChars: 120},
+			result: map[string]any{"a": digits, "b": digits + digits},
+			want: map[string]any{
+				"a": digits[:2] + clippedChars(996, 1000) + digits[998:],
+				"b": digits[:2] + clippedChars(1996, 2000) + digits[998:],
+			},
+		},
+		{
+			name:   "clips nested fields",
+			cfg:    tooloutputclipping.Config{MaxChars: 100},
+			result: map[string]any{"a": map[string]any{"b": digits}},
+			want:   map[string]any{"a": map[string]any{"b": digits[:19] + clippedChars(962, 1000) + digits[981:]}},
+		},
+		{
+			name:   "keeps both ends of a list",
+			cfg:    tooloutputclipping.Config{MaxChars: 100},
+			result: map[string]any{"rows": rows(1000)},
+			want:   map[string]any{"rows": []any{"row_0000", clippedItems(997, 1000), "row_0998", "row_0999"}},
+		},
+		{
+			name:   "keeps the head of a list",
+			cfg:    tooloutputclipping.Config{MaxChars: 100, Strategy: tooloutputclipping.Head},
+			result: map[string]any{"rows": rows(1000)},
+			want:   map[string]any{"rows": []any{"row_0000", "row_0001", "row_0002", clippedItems(997, 1000)}},
+		},
+		{
+			name:   "keeps the tail of a list",
+			cfg:    tooloutputclipping.Config{MaxChars: 100, Strategy: tooloutputclipping.Tail},
+			result: map[string]any{"rows": rows(1000)},
+			want:   map[string]any{"rows": []any{clippedItems(997, 1000), "row_0997", "row_0998", "row_0999"}},
+		},
+		{
+			name:   "keeps more items of a list at one end when the next at the other does not fit",
+			cfg:    tooloutputclipping.Config{MaxChars: 110, HeadRatio: 0.9},
+			result: map[string]any{"rows": append([]any{"row_0000", rows(5)}, rows(100)...)},
+			want:   map[string]any{"rows": []any{"row_0000", clippedItems(98, 102), "row_0097", "row_0098", "row_0099"}},
+		},
+		{
+			name:   "clips the long items at both ends of a list",
+			cfg:    tooloutputclipping.Config{MaxChars: 207},
+			result: map[string]any{"pages": []any{digits, digits, digits}},
+			want: map[string]any{"pages": []any{
+				digits[:12] + clippedChars(976, 1000) + digits[988:],
+				clippedItems(1, 3),
+				digits[:12] + clippedChars(976, 1000) + digits[988:],
+			}},
+		},
+		{
+			name:   "leaves out no item when all of them fit once clipped",
+			cfg:    tooloutputclipping.Config{MaxChars: 207},
+			result: map[string]any{"pages": []any{digits, "ab", digits[:70]}},
+			want:   map[string]any{"pages": []any{digits[:12] + clippedChars(976, 1000) + digits[988:], "ab", digits[:70]}},
+		},
+		{
+			name:   "leaves an item alone that is as short as its marker",
+			cfg:    tooloutputclipping.Config{MaxChars: 66},
+			result: map[string]any{"rows": append([]any{"ab"}, rows(100)...)},
+			want:   map[string]any{"rows": []any{"ab", clippedItems(100, 101)}},
+		},
+		{
+			name:   "gives the only item of a list all of its room",
+			cfg:    tooloutputclipping.Config{MaxChars: 110},
+			result: map[string]any{"content": []any{map[string]any{"text": digits}}},
+			want:   map[string]any{"content": []any{map[string]any{"text": digits[:18] + clippedChars(963, 1000) + digits[981:]}}},
+		},
+		{
+			name:   "clips a Go value as its JSON",
+			cfg:    tooloutputclipping.Config{MaxChars: 120},
+			result: map[string]any{"result": []page{{URL: "a", Text: digits}}},
+			want:   map[string]any{"result": []any{map[string]any{"url": "a", "text": digits[:19] + clippedChars(962, 1000) + digits[981:]}}},
+		},
+		{
+			name:   "keeps the digits of a large integer",
+			cfg:    tooloutputclipping.Config{MaxChars: 100},
+			result: map[string]any{"id": int64(9007199254740993), "log": digits},
+			want:   map[string]any{"id": json.Number("9007199254740993"), "log": digits[:10] + clippedChars(980, 1000) + digits[990:]},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := toJSON(t, tc.result)
+			got := afterTool(t, toolContext(t, nil, "call-1"), tc.cfg, "search", tc.result, nil)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("clipped result mismatch (-want +got):\n%s", diff)
+			}
+			if n := chars(t, got); n > tc.cfg.MaxChars {
+				t.Errorf("clipped result takes %d characters, want at most %d", n, tc.cfg.MaxChars)
+			}
+			if after := toJSON(t, tc.result); after != before {
+				t.Error("the tool's own result was changed")
+			}
+		})
+	}
+}
+
+// A result with more fields than MaxChars has room for cannot be cut field by
+// field, so the model gets the ends of its JSON instead.
+func TestPreview(t *testing.T) {
+	result := map[string]any{"status": "partial", "error": strings.Repeat("e", 300)}
+	for i := range 500 {
+		result[fmt.Sprintf("key_%04d", i)] = i
+	}
+	full := toJSON(t, result)
+
+	got := afterTool(t, toolContext(t, nil, "call-1"), tooloutputclipping.Config{MaxChars: 400}, "search", result, nil)
+
+	if got["clipped"] != true || got["original_chars"] != len(full) || got["status"] != "partial" {
+		t.Errorf("preview = %v, want clipped true, original_chars %d and status partial", got, len(full))
+	}
+	// A long status field would push the preview itself out.
+	if _, ok := got["error"]; ok {
+		t.Error("preview has the error of 300 characters, want only status fields of up to 256")
+	}
+	output, _ := got["output"].(string)
+	head, tail, marked := strings.Cut(output, "... [clipped ")
+	if !marked || !strings.HasPrefix(full, head) || !strings.HasPrefix(head, `{"error":"eee`) || !strings.HasSuffix(tail, `"key_0499":499,"status":"partial"}`) {
+		t.Errorf("preview output = %q, want both ends of the result's JSON", output)
+	}
+	if n := chars(t, got); n > 400 || n < 395 {
+		t.Errorf("preview takes %d characters, want nearly all of 400", n)
+	}
+}
+
+// A status field is dropped from the preview rather than pushing it over
+// MaxChars.
+func TestPreviewDropsStatusFieldWithoutRoom(t *testing.T) {
+	result := map[string]any{"status": strings.Repeat("s", 60)}
+	for i := range 500 {
+		result[fmt.Sprintf("key_%04d", i)] = i
+	}
+	for _, tc := range []struct {
+		maxChars   int
+		wantStatus bool
+	}{
+		// {"clipped":true,"original_chars":7463,"output":"...","status":"sss..."}
+		{125, true},
+		{124, false},
+	} {
+		got := afterTool(t, toolContext(t, nil, "call-1"), tooloutputclipping.Config{MaxChars: tc.maxChars}, "search", result, nil)
+		if _, ok := got["status"]; ok != tc.wantStatus {
+			t.Errorf("MaxChars %d: preview has the status = %v, want %v", tc.maxChars, ok, tc.wantStatus)
+		}
+		if n := chars(t, got); n > tc.maxChars {
+			t.Errorf("MaxChars %d: preview takes %d characters", tc.maxChars, n)
+		}
+	}
+}
+
+// ADK gives the model the text of a failed call's error, so that text is
+// clipped as a result with the text under "error" is.
+func TestClipsLongError(t *testing.T) {
+	got := afterTool(t, toolContext(t, nil, "call-1"), tooloutputclipping.Config{MaxChars: 100}, "search", nil, errors.New(digits))
+	want := map[string]any{"error": digits[:20] + clippedChars(960, 1000) + digits[980:]}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("clipped error mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func artifactsIn(svc artifact.Service) agent.Artifacts {
+	return &artifactinternal.Artifacts{Service: svc, AppName: "app", UserID: "user", SessionID: "session"}
+}
+
+func TestSaveToArtifact(t *testing.T) {
+	artifacts := artifactsIn(artifact.InMemoryService())
+	ctx := toolContext(t, artifacts, "call-1")
+	result := map[string]any{"status": "ok", "log": digits + "<&>"}
+
+	got := afterTool(t, ctx, tooloutputclipping.Config{MaxChars: 400, SaveToArtifact: true}, "search", result, nil)
+
+	const name = "clipped_search_call-1.json"
+	want := map[string]any{
+		"status":            "ok",
+		"log":               got["log"],
+		"_clipped_artifact": name,
+		"_clipped_hint":     "Full output saved to artifact '" + name + "'. Use an artifact tool to inspect it if needed.",
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("clipped result mismatch (-want +got):\n%s", diff)
+	}
+	if n := chars(t, got); n > 400 || n < 395 {
+		t.Errorf("clipped result takes %d characters, want nearly all of 400", n)
+	}
+	saved, err := artifacts.Load(t.Context(), name)
+	if err != nil {
+		t.Fatalf("Load(%q) error = %v", name, err)
+	}
+	if diff := cmp.Diff(genai.NewPartFromText(toJSON(t, result)), saved.Part); diff != "" {
+		t.Errorf("artifact mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestArtifactName(t *testing.T) {
+	for _, tc := range []struct{ name, tool, callID, want string }{
+		{"unsafe characters", "docs/read page", "call:1/2", "clipped_docs_read_page_call_1_2.json"},
+		{"nothing but unsafe characters", "日本", "call-1", "clipped_tool_call-1.json"},
+		{
+			// The hashes keep two long names with the same start apart.
+			"long names", strings.Repeat("t", 65), strings.Repeat("c", 49),
+			"clipped_" + strings.Repeat("t", 55) + "_e8fda0ee_" + strings.Repeat("c", 39) + "_89ae78f6.json",
+		},
+		{
+			"longest names kept whole", strings.Repeat("t", 64), strings.Repeat("c", 48),
+			"clipped_" + strings.Repeat("t", 64) + "_" + strings.Repeat("c", 48) + ".json",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := toolContext(t, artifactsIn(artifact.InMemoryService()), tc.callID)
+			got := afterTool(t, ctx, tooloutputclipping.Config{MaxChars: 600, SaveToArtifact: true}, tc.tool, map[string]any{"log": digits}, nil)
+			if got["_clipped_artifact"] != tc.want {
+				t.Errorf("artifact name = %v, want %q", got["_clipped_artifact"], tc.want)
+			}
+		})
+	}
+}
+
+type failingArtifacts struct{ agent.Artifacts }
+
+func (failingArtifacts) Save(context.Context, string, *genai.Part) (*artifact.SaveResponse, error) {
+	return nil, errors.New("disk full")
+}
+
+// A result whose artifact cannot be saved is still clipped, but without
+// pointing the model to an artifact that is not there.
+func TestArtifactNotSaved(t *testing.T) {
+	const kib = 1 << 10
+	for _, tc := range []struct {
+		name      string
+		artifacts agent.Artifacts
+		size      int // of the result's JSON
+		maxBytes  int
+		wantLog   string // empty if the artifact is saved
+	}{
+		{"no artifact service", nil, kib, 0, "no artifact service"},
+		{"failing artifact service", failingArtifacts{}, kib, 0, "disk full"},
+		{"larger than MaxArtifactBytes", artifactsIn(artifact.InMemoryService()), kib + 1, kib, "MaxArtifactBytes"},
+		{"larger than the default of 20 MiB", artifactsIn(artifact.InMemoryService()), 20*kib*kib + 1, 0, "MaxArtifactBytes"},
+		{"exactly MaxArtifactBytes", artifactsIn(artifact.InMemoryService()), kib, kib, ""},
+		{"no limit", artifactsIn(artifact.InMemoryService()), kib, -1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := map[string]any{"log": strings.Repeat("a", tc.size-len(`{"log":""}`))}
+			var log bytes.Buffer
+			cfg := tooloutputclipping.Config{
+				MaxChars: 400, SaveToArtifact: true, MaxArtifactBytes: tc.maxBytes,
+				Logger: slog.New(slog.NewJSONHandler(&log, nil)),
+			}
+			got := afterTool(t, toolContext(t, tc.artifacts, "call-1"), cfg, "search", result, nil)
+			if s, _ := got["log"].(string); !strings.Contains(s, "[clipped ") {
+				t.Errorf("log = %q, want it clipped", s)
+			}
+			if tc.wantLog == "" {
+				if got["_clipped_artifact"] == nil || log.Len() != 0 {
+					t.Errorf("artifact = %v, log = %s, want an artifact and no record", got["_clipped_artifact"], &log)
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Errorf("clipped result has fields other than log: %v", got)
+			}
+			var record struct{ Level, Tool, Error string }
+			if err := json.Unmarshal(log.Bytes(), &record); err != nil {
+				t.Fatalf("log = %q, want one record: %v", &log, err)
+			}
+			if record.Level != "WARN" || record.Tool != "search" || !strings.Contains(record.Error, tc.wantLog) {
+				t.Errorf("record = %+v, want a warning about %q for search", record, tc.wantLog)
+			}
+		})
+	}
+}
+
+func TestArtifactNotSavedWithoutLogger(t *testing.T) {
+	cfg := tooloutputclipping.Config{MaxChars: 100, SaveToArtifact: true}
+	got := afterTool(t, toolContext(t, nil, "call-1"), cfg, "search", map[string]any{"log": digits}, nil)
+	want := map[string]any{"log": digits[:21] + clippedChars(958, 1000) + digits[979:]}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("clipped result mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// newTool returns a tool that answers every call with result and err.
+func newTool(t *testing.T, name string, result map[string]any, err error) tool.Tool {
+	t.Helper()
+	tl, newErr := functiontool.New(functiontool.Config{Name: name, Description: "Returns a fixed result."},
+		func(agent.Context, struct{}) (map[string]any, error) { return result, err })
+	if newErr != nil {
+		t.Fatal(newErr)
+	}
+	return tl
+}
+
+func functionCalls(calls ...*genai.FunctionCall) *genai.Content {
+	c := &genai.Content{Role: genai.RoleModel}
+	for _, call := range calls {
+		c.Parts = append(c.Parts, &genai.Part{FunctionCall: call})
+	}
+	return c
+}
+
+// run runs one turn of an agent with the plugin that cfg describes and returns
+// the events it stored in the session.
+func run(t *testing.T, agentCfg llmagent.Config, cfg tooloutputclipping.Config) []*session.Event {
+	t.Helper()
+	agentCfg.Name = "agent"
+	a, err := llmagent.New(agentCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := tooloutputclipping.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := session.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName: "app", Agent: a, SessionService: sessions, ArtifactService: artifact.InMemoryService(),
+		AutoCreateSession: true, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testutil.CollectEvents(r.Run(t.Context(), "user", "session", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{})); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	resp, err := sessions.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "user", SessionID: "session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []*session.Event
+	for ev := range resp.Session.Events().All() {
+		events = append(events, ev)
+	}
+	return events
+}
+
+// Parallel calls are clipped before the session and the model get their
+// results, and load_artifacts gets the model the full result back.
+func TestRunnerClipsParallelCalls(t *testing.T) {
+	logs := map[string]any{"status": "ok", "log": digits}
+	model := &testutil.MockModel{Responses: []*genai.Content{
+		functionCalls(
+			&genai.FunctionCall{ID: "call-1", Name: "fetch_log"},
+			&genai.FunctionCall{ID: "call-2", Name: "run_tests"},
+		),
+		functionCalls(&genai.FunctionCall{ID: "call-3", Name: "load_artifacts", Args: map[string]any{
+			"artifact_names": []any{"clipped_fetch_log_call-1.json"},
+		}}),
+		genai.NewContentFromText("done", genai.RoleModel),
+	}}
+	events := run(t, llmagent.Config{Model: model, Tools: []tool.Tool{
+		newTool(t, "fetch_log", logs, nil),
+		newTool(t, "run_tests", nil, errors.New("FAIL "+digits)),
+		loadartifactstool.New(),
+	}}, tooloutputclipping.Config{MaxChars: 400, SaveToArtifact: true})
+
+	stored := events[2]
+	if n := len(stored.Content.Parts); n != 2 {
+		t.Fatalf("event after the calls has %d parts, want 2", n)
+	}
+	for i, field := range []string{"log", "error"} {
+		response := stored.Content.Parts[i].FunctionResponse.Response
+		if text, _ := response[field].(string); !strings.Contains(text, "[clipped ") {
+			t.Errorf("stored response %d has %s = %q, want it clipped", i, field, text)
+		}
+		if n := chars(t, response); n > 400 {
+			t.Errorf("stored response %d takes %d characters, want at most 400", i, n)
+		}
+	}
+	wantDelta := map[string]int64{"clipped_fetch_log_call-1.json": 0, "clipped_run_tests_call-2.json": 0}
+	if diff := cmp.Diff(wantDelta, stored.Actions.ArtifactDelta); diff != "" {
+		t.Errorf("ArtifactDelta mismatch (-want +got):\n%s", diff)
+	}
+	sent := model.Requests[1].Contents
+	if diff := cmp.Diff(stored.Content.Parts, sent[len(sent)-1].Parts); diff != "" {
+		t.Errorf("responses sent to the model differ from the stored ones (-stored +sent):\n%s", diff)
+	}
+	loaded := model.Requests[2].Contents
+	if got, want := loaded[len(loaded)-1].Parts[1].Text, toJSON(t, logs); got != want {
+		t.Errorf("load_artifacts gave the model %q, want %q", got, want)
+	}
+}
+
+// ADK makes an agent's structured answer from the result of the
+// set_model_response tool, so clipping that would corrupt the answer.
+func TestRunnerKeepsStructuredAnswer(t *testing.T) {
+	answer := map[string]any{"summary": digits}
+	model := &testutil.MockModel{Responses: []*genai.Content{
+		functionCalls(&genai.FunctionCall{ID: "call-1", Name: "set_model_response", Args: answer}),
+	}}
+	events := run(t, llmagent.Config{
+		Model: model,
+		Tools: []tool.Tool{newTool(t, "fetch_log", nil, nil)},
+		OutputSchema: &genai.Schema{Type: genai.TypeObject, Properties: map[string]*genai.Schema{
+			"summary": {Type: genai.TypeString},
+		}},
+	}, tooloutputclipping.Config{MaxChars: 100})
+
+	if got, want := events[len(events)-1].Content.Parts[0].Text, toJSON(t, answer); got != want {
+		t.Errorf("answer = %q, want %q", got, want)
+	}
+}
+
+// FuzzClip pins what holds for every result, however its JSON nests. 512 is
+// more than the fixed fields of the longest preview take.
+func FuzzClip(f *testing.F) {
+	for _, seed := range []string{
+		`{}`,
+		`{"log":"` + strings.Repeat("a", 3000) + `"}`,
+		`{"log":"` + strings.Repeat(`\"\\\n\u0001\u2028`, 300) + `"}`,
+		`{"log":"` + strings.Repeat("🙂é", 800) + `","status":"ok"}`,
+		`{"rows":[` + strings.Repeat(`{"id":1,"name":"abc"},`, 200) + `null]}`,
+		`{"rows":[` + strings.Repeat(`12345678901234567890,`, 200) + `true]}`,
+		`{"a":` + strings.Repeat("[", 700) + `"` + strings.Repeat("deep", 200) + `"` + strings.Repeat("]", 700) + `}`,
+		`{"a":` + strings.Repeat(`{"k":`, 300) + `"` + strings.Repeat("deep", 200) + `"` + strings.Repeat("}", 300) + `}`,
+		`{"` + strings.Repeat("long key ", 200) + `":1}`,
+		`{` + strings.Repeat(`"":0,`, 3) + `"error":"` + strings.Repeat("e", 900) + `","status":"` + strings.Repeat("s", 200) + `"}`,
+	} {
+		for _, strategy := range []string{"head_tail", "head", "tail"} {
+			f.Add(seed, strategy, uint16(0), false)
+			f.Add(seed, strategy, uint16(100), true)
+		}
+	}
+	f.Fuzz(func(t *testing.T, doc, strategy string, extra uint16, save bool) {
+		var result map[string]any
+		if json.Unmarshal([]byte(doc), &result) != nil {
+			t.Skip("not a JSON object")
+		}
+		cfg := tooloutputclipping.Config{MaxChars: 512 + int(extra), Strategy: tooloutputclipping.Strategy(strategy), SaveToArtifact: save}
+		if _, err := tooloutputclipping.New(cfg); err != nil {
+			t.Skip("not a strategy")
+		}
+		ctx := toolContext(t, artifactsIn(artifact.InMemoryService()), "call-1")
+		got := afterTool(t, ctx, cfg, strings.Repeat("long_tool_name", 10), result, nil)
+
+		size := chars(t, result)
+		if size <= cfg.MaxChars {
+			if got != nil {
+				t.Errorf("result of %d characters was clipped to %d", size, cfg.MaxChars)
+			}
+			return
+		}
+		if n := chars(t, got); got == nil || n > cfg.MaxChars {
+			t.Errorf("result of %d characters became one of %d, want at most %d", size, n, cfg.MaxChars)
+		}
+		// Maps are visited in random order, which must not show in the result.
+		if again := afterTool(t, ctx, cfg, strings.Repeat("long_tool_name", 10), result, nil); toJSON(t, again) != toJSON(t, got) {
+			t.Error("clipping the same result twice gave two different results")
+		}
+	})
+}
