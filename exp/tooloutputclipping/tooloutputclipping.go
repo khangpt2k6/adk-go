@@ -36,16 +36,16 @@
 // can still read all of it. That tool puts the whole artifact into the next
 // model request, and the plugin does not clip it there.
 //
-// ADK stops at the first after-tool callback that returns a result. So the
-// plugin does not clip a result that an earlier plugin replaced, and when it
-// clips one, the after-tool callbacks of later plugins and of the agent do not
+// ADK stops at the first after-tool callback that returns a result or an error.
+// So the plugin does not clip a result that another after-tool callback returns,
+// and when it clips one, the callbacks of later plugins and of the agent do not
 // run. Register it after the plugins that need to see every result, or results
 // in full. Do not leave it to a callback of the agent to redact results: it
 // does not run for the long ones.
 //
-// ADK Go runs no tool callbacks for a tool that is a node of a workflow, nor for
-// what a streaming tool sends in live mode, so neither is clipped. adk-python
-// clips the former.
+// ADK Go runs no after-tool callbacks for a tool that is a node of a workflow,
+// for what a streaming tool sends in live mode, and for the answer of a
+// sub-agent in task mode, so those are not clipped. adk-python clips the first.
 //
 // It is a port of adk-python's ToolOutputClippingPlugin
 // (src/google/adk/plugins/_tool_output_clipping_plugin.py).
@@ -74,6 +74,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/converters"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/tool"
@@ -136,6 +137,9 @@ type Config struct {
 	// under "_clipped_artifact" and a note about it for the model under
 	// "_clipped_hint". If the call failed, the note is at the end of the error
 	// instead. A result that cannot be saved is clipped without them.
+	//
+	// A Claude model does not get the note with a result that has a "content"
+	// field, because model/anthropicmodel sends only that field.
 	//
 	// The name has the function call ID in it. With a model that uses an ID
 	// again, the name in an older result leads to the newer one.
@@ -228,7 +232,8 @@ func (c *clipper) afterTool(ctx agent.Context, t tool.Tool, _, result map[string
 		// adk-python they do not matter.
 		text = c.clipError(text, reference)
 		if err != nil {
-			return nil, &clippedError{text, err}
+			// Telemetry still gets the type of the tool's error.
+			return nil, errortype.With(&clippedError{text, err}, errortype.Attribute(err).Value.AsString())
 		}
 		return map[string]any{"error": text}, nil
 	}
@@ -246,7 +251,7 @@ func (c *clipper) afterTool(ctx agent.Context, t tool.Tool, _, result map[string
 			return clipped, nil
 		}
 	}
-	return c.preview(decoded, full, reference), nil
+	return c.preview(result, full, reference), nil
 }
 
 // clippedError is the error of a tool with a clipped text.
@@ -301,7 +306,8 @@ func measure(value any) measured {
 }
 
 // clip returns m's value cut to at most limit characters of JSON, and how many
-// it takes. That can be more where limit has no room for a marker.
+// it takes. That can be more, because a map keeps all of its fields and a marker
+// needs room.
 func (c *clipper) clip(m measured, limit int) (value any, chars int) {
 	s, isString := m.value.(string)
 	switch {
@@ -345,13 +351,12 @@ func (c *clipper) clipList(items []measured, limit int) ([]any, int) {
 	marker := func(clipped int) string {
 		return fmt.Sprintf("... [clipped %d items; original %d items] ...", clipped, len(items))
 	}
-	room := limit - 2 // the brackets
-	itemLimit := room
+	itemLimit := limit - 2 // the brackets
 	if len(items) > 1 {
-		room -= jsonLen(marker(len(items))) + 1
-		// Half of that, so that a long item at each end fits. adk-python allows
-		// an item half of limit, and then the second one never fits.
-		itemLimit = (room - 1) / 2
+		// Half of what the marker leaves, so that a long item at each end fits.
+		// adk-python allows an item half of limit, and then the second one
+		// never fits.
+		itemLimit = (limit - 4 - jsonLen(marker(len(items)))) / 2
 	}
 
 	var head, tail []any // tail starts with the last item
@@ -363,10 +368,10 @@ func (c *clipper) clipList(items []measured, limit int) ([]any, int) {
 		item, ok := cut[next]
 		if !ok {
 			item.value, item.chars = c.clip(items[next], itemLimit)
-			if item.chars > room && itemLimit >= 100 {
-				// The item has too many fields. adk-python drops it, which leaves
-				// nothing of a list of such items. With less than 100 characters
-				// there would be little to see next to the marker in the text.
+			if item.chars > itemLimit && itemLimit >= 100 {
+				// The item has too many fields. adk-python can lose all items of a
+				// list this way. In less than 100 characters there would be little
+				// to see next to the marker in the text.
 				full, _ := encodeJSON(items[next].value)
 				text := c.clipString(full, itemLimit)
 				item.value, item.chars = text, jsonLen(text)
@@ -443,13 +448,13 @@ func (c *clipper) split(kept int) (head, tail int) {
 }
 
 // preview returns what replaces a result that is still too long with all of
-// its values cut, such as one with thousands of fields. result is nil if full
-// could not be decoded.
+// its values cut, such as one with thousands of fields, or whose JSON cannot be
+// decoded.
 func (c *clipper) preview(result map[string]any, full string, reference map[string]any) map[string]any {
 	const outputField = `,"output":`
 	out := map[string]any{"clipped": true, "original_chars": utf8.RuneCountInString(full)}
 	maps.Copy(out, reference)
-	for _, k := range []string{"status", "error", "error_message", "isError"} {
+	for _, k := range []string{"status", "error", "error_message", "isError", "is_error"} {
 		v, ok := result[k]
 		if !ok || jsonLen(v) > 256 {
 			continue

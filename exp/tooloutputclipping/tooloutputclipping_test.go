@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"math"
 	"strings"
 	"testing"
@@ -36,6 +37,7 @@ import (
 	"google.golang.org/adk/v2/exp/tooloutputclipping"
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/plugin"
@@ -252,12 +254,14 @@ func TestClip(t *testing.T) {
 		URL  string `json:"url"`
 		Text string `json:"text"`
 	}
-	// wide takes 711 characters even if every value is cut.
-	wide := map[string]any{}
+	// wide has too many fields to take less than 724 characters.
+	wide := map[string]any{"text": digits}
 	for i := range 60 {
-		wide[fmt.Sprintf("key_%02d", i)] = i
+		wide[fmt.Sprintf("key_%02d", i)] = float64(i)
 	}
 	wideJSON := toJSON(t, wide)
+	wideCut := maps.Clone(wide)
+	wideCut["text"] = "..."
 	for _, tc := range []struct {
 		name   string
 		cfg    tooloutputclipping.Config
@@ -449,18 +453,37 @@ func TestClip(t *testing.T) {
 		},
 		{
 			name:   "keeps the only item of a list as text when it does not fit with its values cut",
-			cfg:    tooloutputclipping.Config{MaxChars: 400},
-			result: map[string]any{"rows": []any{wide}},
-			want:   map[string]any{"rows": []any{wideJSON[:145] + clippedChars(421, 711) + wideJSON[566:]}},
+			cfg:    tooloutputclipping.Config{MaxChars: 400, HeadRatio: 0.9},
+			result: map[string]any{"rows": []any{wide}, "log": digits + digits},
+			want: map[string]any{
+				"rows": []any{wideJSON[:107] + clippedChars(1602, 1721) + wideJSON[1709:]},
+				"log":  digits[:126] + clippedChars(1859, 2000) + digits[985:],
+			},
 		},
 		{
-			name:   "keeps the items at both ends of a list as text when none fits with its values cut",
+			name:   "keeps the items at both ends of a list when they just fit with their values cut",
+			cfg:    tooloutputclipping.Config{MaxChars: 1506},
+			result: map[string]any{"rows": []any{wide, wide, wide}},
+			want:   map[string]any{"rows": []any{wideCut, clippedItems(1, 3), wideCut}},
+		},
+		{
+			name:   "keeps two items as text rather than one with its values cut",
+			cfg:    tooloutputclipping.Config{MaxChars: 1505},
+			result: map[string]any{"rows": []any{wide, wide, wide}},
+			want: map[string]any{"rows": []any{
+				wideJSON[:309] + clippedChars(1103, 1721) + wideJSON[1412:],
+				clippedItems(1, 3),
+				wideJSON[:309] + clippedChars(1103, 1721) + wideJSON[1412:],
+			}},
+		},
+		{
+			name:   "keeps items as text of 100 characters",
 			cfg:    tooloutputclipping.Config{MaxChars: 258},
 			result: map[string]any{"rows": []any{wide, wide, wide}},
 			want: map[string]any{"rows": []any{
-				wideJSON[:22] + clippedChars(667, 711) + wideJSON[689:],
+				wideJSON[:22] + clippedChars(1677, 1721) + wideJSON[1699:],
 				clippedItems(1, 3),
-				wideJSON[:22] + clippedChars(667, 711) + wideJSON[689:],
+				wideJSON[:22] + clippedChars(1677, 1721) + wideJSON[1699:],
 			}},
 		},
 		{
@@ -538,10 +561,10 @@ func TestPreview(t *testing.T) {
 // encoding/json writes the number 1e999 but does not read it, so there is
 // nothing to cut field by field.
 func TestPreviewOfNumberOutOfRange(t *testing.T) {
-	result := map[string]any{"log": digits, "n": json.Number("1e999")}
-	full := toJSON(t, result)
-	got := afterTool(t, toolContext(t, nil, "call-1"), tooloutputclipping.Config{MaxChars: 200}, "search", result, nil)
-	want := map[string]any{"clipped": true, "original_chars": 1020, "output": full[:48] + clippedChars(924, 1020) + full[972:]}
+	result := map[string]any{"status": "ok", "log": digits, "n": json.Number("1e999")}
+	cfg := tooloutputclipping.Config{MaxChars: 200, Strategy: tooloutputclipping.Head}
+	got := afterTool(t, toolContext(t, nil, "call-1"), cfg, "search", result, nil)
+	want := map[string]any{"clipped": true, "original_chars": 1034, "status": "ok", "output": toJSON(t, result)[:85] + clippedChars(949, 1034)}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("preview mismatch (-want +got):\n%s", diff)
 	}
@@ -560,7 +583,7 @@ func manyFields(name string, value any) map[string]any {
 // The fields that say how the call went stay in the preview, unless they are
 // long themselves.
 func TestPreviewKeepsShortStatusFields(t *testing.T) {
-	for _, name := range []string{"status", "error", "error_message", "isError"} {
+	for _, name := range []string{"status", "error", "error_message", "isError", "is_error"} {
 		for size, want := range map[int]bool{256: true, 257: false} {
 			result := manyFields(name, strings.Repeat("é", size-len(`""`)))
 			got := afterTool(t, toolContext(t, nil, "call-1"), tooloutputclipping.Config{MaxChars: 1000}, "search", result, nil)
@@ -611,10 +634,11 @@ func TestClipsLongError(t *testing.T) {
 		cfg  tooloutputclipping.Config
 		want string
 	}{
-		{tooloutputclipping.Config{MaxChars: 100}, digits[:20] + clippedChars(960, 1000) + digits[980:]},
+		{tooloutputclipping.Config{MaxChars: 100, Strategy: tooloutputclipping.Tail}, clippedChars(960, 1000) + digits[960:]},
 		{tooloutputclipping.Config{MaxChars: 400, SaveToArtifact: true}, digits[:116] + clippedChars(767, 1000) + digits[883:] + hint},
 	} {
-		ctx := toolContext(t, artifactsIn(artifact.InMemoryService()), "call-1")
+		artifacts := artifactsIn(artifact.InMemoryService())
+		ctx := toolContext(t, artifacts, "call-1")
 		got := afterTool(t, ctx, tc.cfg, "search", map[string]any{"error": digits}, nil)
 		if diff := cmp.Diff(map[string]any{"error": tc.want}, got); diff != "" {
 			t.Errorf("MaxChars %d: clipped error result mismatch (-want +got):\n%s", tc.cfg.MaxChars, diff)
@@ -634,6 +658,18 @@ func TestClipsLongError(t *testing.T) {
 		}
 		if diff := cmp.Diff(tc.want, err.Error()); diff != "" {
 			t.Errorf("MaxChars %d: text of the error mismatch (-want +got):\n%s", tc.cfg.MaxChars, diff)
+		}
+		if got, want := errortype.Attribute(err), errortype.Attribute(toolErr); got != want {
+			t.Errorf("MaxChars %d: type of the error in telemetry = %v, want %v", tc.cfg.MaxChars, got, want)
+		}
+		if tc.cfg.SaveToArtifact {
+			saved, err := artifacts.Load(t.Context(), "clipped_search_call-1.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(`{"error":"`+digits+`"}`, saved.Part.Text); diff != "" {
+				t.Errorf("artifact mismatch (-want +got):\n%s", diff)
+			}
 		}
 	}
 }
@@ -688,7 +724,7 @@ func TestLowMaxChars(t *testing.T) {
 
 func TestArtifactName(t *testing.T) {
 	for _, tc := range []struct{ name, tool, callID, want string }{
-		{"unsafe characters", "/docs//read.page", "call:1/2", "clipped_docs_read.page_call_1_2.json"},
+		{"unsafe characters", "/docs//read.page", "call:1/2/", "clipped_docs_read.page_call_1_2.json"},
 		{"nothing but unsafe characters", "日本", "call-1", "clipped_tool_call-1.json"},
 		{
 			// The hashes keep two long names with the same start apart.
@@ -713,7 +749,7 @@ func TestArtifactName(t *testing.T) {
 type failingArtifacts struct{ agent.Artifacts }
 
 func (failingArtifacts) Save(context.Context, string, *genai.Part) (*artifact.SaveResponse, error) {
-	return nil, fmt.Errorf("save: %w", &fs.PathError{Op: "write", Path: "app/user-1/session-1", Err: errors.New("disk full")})
+	return nil, fmt.Errorf("save: %w", &fs.PathError{Op: "write", Path: "app/user-1/session-1", Err: errors.New("no space for user-1")})
 }
 
 // A result whose artifact cannot be saved is still clipped, but without
