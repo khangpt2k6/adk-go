@@ -395,6 +395,14 @@ func TestClip(t *testing.T) {
 			},
 		},
 		{
+			// b takes 12 characters and a takes 13. If b counted as longer, a
+			// would be cut to its third of the 38 that all three share.
+			name:   "gives a nested value its place by size",
+			cfg:    tooloutputclipping.Config{MaxChars: 56},
+			result: map[string]any{"a": digits[:11], "b": map[string]any{"x": "1234"}, "log": digits},
+			want:   map[string]any{"a": digits[:11], "b": map[string]any{"x": "1234"}, "log": digits[:4] + "..." + digits[996:]},
+		},
+		{
 			name:   "keeps both ends of a list",
 			cfg:    tooloutputclipping.Config{MaxChars: 100},
 			result: map[string]any{"rows": rows(1000)},
