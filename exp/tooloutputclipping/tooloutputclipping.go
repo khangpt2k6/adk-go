@@ -42,18 +42,22 @@
 // agent do not run. Register it after the plugins that need to see every result,
 // or results in full.
 //
-// Redact results before they are clipped. Later, the artifact still has the full
-// text, and part of a secret can be left next to a marker. A callback that
-// returns redacted results keeps the plugin from running, so do not register the
-// plugin then, but call it from that callback:
+// Redact results and errors before they are clipped. Later, the artifact still
+// has the full text, and part of a secret can be left next to a marker. Do not
+// register the plugin next to an after-tool callback that redacts, because once
+// one of them returns a result, the other does not run. Call the plugin from that
+// callback instead:
 //
 //	func redactAndClip(ctx agent.Context, t tool.Tool, args, result map[string]any, err error) (map[string]any, error) {
 //		result, err = redact(result, err)
 //		if clipped, clippedErr := p.AfterToolCallback()(ctx, t, args, result, err); clipped != nil || clippedErr != nil {
 //			return clipped, clippedErr
 //		}
-//		return result, err // within the limit
+//		return result, err // not clipped
 //	}
+//
+// The error that redact returns has to wrap the original one. Otherwise ADK does
+// not recognize the error of a panic, and the model gets its value and stack.
 //
 // ADK Go runs no after-tool callbacks for a tool that is a node of a workflow,
 // for what a streaming tool sends in live mode, and for the answer of a
@@ -541,8 +545,8 @@ func fileNamePart(s string, maxLen int) string {
 	return cmp.Or(safe, "tool")
 }
 
-// jsonLen returns how many characters v takes as JSON. v has to be part of a
-// value that was encoded or decoded before.
+// jsonLen returns how many characters v takes as JSON, which must be able to
+// hold v.
 func jsonLen(v any) int {
 	s, _ := encodeJSON(v) // cannot fail for such a value
 	return utf8.RuneCountInString(s)

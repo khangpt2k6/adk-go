@@ -931,12 +931,21 @@ func TestRunnerKeepsStructuredAnswer(t *testing.T) {
 	}
 }
 
-// The callback from the package comment redacts every outcome of a call, and what
-// the artifacts have.
+// redactedError has another text than the error it wraps.
+type redactedError struct {
+	text string
+	err  error
+}
+
+func (e *redactedError) Error() string { return e.text }
+func (e *redactedError) Unwrap() error { return e.err }
+
+// The callback from the package comment redacts every outcome of a call and what
+// the artifacts have, and ADK still keeps a panic from the model.
 func TestRunnerRedactsAndClips(t *testing.T) {
 	redact := func(result map[string]any, err error) (map[string]any, error) {
 		if err != nil {
-			return nil, errors.New(strings.ReplaceAll(err.Error(), "hunter2", "***"))
+			return nil, &redactedError{strings.ReplaceAll(err.Error(), "hunter2", "***"), err}
 		}
 		redacted := maps.Clone(result)
 		if text, ok := result["text"].(string); ok {
@@ -958,8 +967,9 @@ func TestRunnerRedactsAndClips(t *testing.T) {
 			&genai.FunctionCall{ID: "call-2", Name: "long"},
 			&genai.FunctionCall{ID: "call-3", Name: "short_error"},
 			&genai.FunctionCall{ID: "call-4", Name: "long_error"},
+			&genai.FunctionCall{ID: "call-5", Name: "panic"},
 		),
-		functionCalls(&genai.FunctionCall{ID: "call-5", Name: "load_artifacts", Args: map[string]any{
+		functionCalls(&genai.FunctionCall{ID: "call-6", Name: "load_artifacts", Args: map[string]any{
 			"artifact_names": []any{"clipped_long_call-2.json", "clipped_long_error_call-4.json"},
 		}}),
 		genai.NewContentFromText("done", genai.RoleModel),
@@ -971,14 +981,15 @@ func TestRunnerRedactsAndClips(t *testing.T) {
 			newTool(t, "long", map[string]any{"text": "hunter2" + digits}, nil),
 			newTool(t, "short_error", nil, errors.New("hunter2")),
 			newTool(t, "long_error", nil, errors.New("hunter2"+digits)),
+			newTool(t, "panic", nil, toolinternal.NewPanicError("panic", "hunter2", nil)),
 			loadartifactstool.New(),
 		},
 		AfterToolCallbacks: []llmagent.AfterToolCallback{redactAndClip},
 	})
 
-	// The last request has the four outcomes and the two artifacts.
+	// The last request has the five outcomes and the two artifacts.
 	sent := toJSON(t, model.Requests[2].Contents)
-	for text, want := range map[string]int{"hunter2": 0, "***": 6, "[clipped ": 2, "***" + digits: 2} {
+	for text, want := range map[string]int{"hunter2": 0, "***": 6, "[clipped ": 2, "***" + digits: 2, "internal error": 1} {
 		if got := strings.Count(sent, text); got != want {
 			t.Errorf("the model got %.12q %d times, want %d", text, got, want)
 		}
