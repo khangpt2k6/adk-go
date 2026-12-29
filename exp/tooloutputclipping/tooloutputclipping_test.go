@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"math"
 	"strings"
@@ -644,7 +645,7 @@ func TestArtifactName(t *testing.T) {
 type failingArtifacts struct{ agent.Artifacts }
 
 func (failingArtifacts) Save(context.Context, string, *genai.Part) (*artifact.SaveResponse, error) {
-	return nil, errors.New("disk full")
+	return nil, &fs.PathError{Op: "write", Path: "app/user-1/session-1", Err: errors.New("disk full")}
 }
 
 // A result whose artifact cannot be saved is still clipped, but without
@@ -659,7 +660,7 @@ func TestArtifactNotSaved(t *testing.T) {
 		wantLog   string // empty if the artifact is saved
 	}{
 		{"no artifact service", nil, kib, 0, "no artifact service"},
-		{"failing artifact service", failingArtifacts{}, kib, 0, "disk full"},
+		{"failing artifact service", failingArtifacts{}, kib, 0, "artifact service error of type *errors.errorString"},
 		{"larger than MaxArtifactBytes", artifactsIn(artifact.InMemoryService()), kib + 1, kib, "MaxArtifactBytes"},
 		{"larger than the default of 20 MiB", artifactsIn(artifact.InMemoryService()), 20*kib*kib + 1, 0, "MaxArtifactBytes"},
 		{"exactly MaxArtifactBytes", artifactsIn(artifact.InMemoryService()), kib, kib, ""},
@@ -692,6 +693,9 @@ func TestArtifactNotSaved(t *testing.T) {
 			}
 			if record.Level != "WARN" || record.Tool != "search" || !strings.Contains(record.Error, tc.wantLog) {
 				t.Errorf("record = %+v, want a warning about %q for search", record, tc.wantLog)
+			}
+			if strings.Contains(log.String(), "user-1") {
+				t.Errorf("log has the path from the artifact service's error: %s", &log)
 			}
 		})
 	}

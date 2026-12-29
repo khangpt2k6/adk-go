@@ -134,8 +134,9 @@ type Config struct {
 	MaxArtifactBytes int
 
 	// Logger receives a WARN record when SaveToArtifact cannot save a result.
-	// The record has the tool's name, the function call ID and the error, and
-	// nothing from the result. Nil records nothing.
+	// The record has the tool's name, the function call ID and the reason. It
+	// has nothing from the result, and only the type of an error that the
+	// artifact service returned. Nil records nothing.
 	Logger *slog.Logger
 
 	// Name is the plugin name. It defaults to [DefaultName].
@@ -426,7 +427,11 @@ func (c *clipper) saveArtifact(ctx agent.Context, toolName, full string) map[str
 		// adk-python saves an application/json blob, which its load_artifacts
 		// turns into text for the model. ADK Go's load_artifacts gives the
 		// model the part as it was saved, so it has to be text already.
-		_, err = artifacts.Save(ctx, name, genai.NewPartFromText(full))
+		if _, saveErr := artifacts.Save(ctx, name, genai.NewPartFromText(full)); saveErr != nil {
+			// A service can write the path of the artifact into its error, and
+			// that has the IDs of the user and the session.
+			err = fmt.Errorf("artifact service error of type %T", innermost(saveErr))
+		}
 	}
 	if err != nil {
 		// Failing the call instead would lose the outcome of a tool that has
@@ -439,6 +444,13 @@ func (c *clipper) saveArtifact(ctx agent.Context, toolName, full string) map[str
 		"_clipped_artifact": name,
 		"_clipped_hint":     fmt.Sprintf("Full output saved to artifact '%s'. Use an artifact tool to inspect it if needed.", name),
 	}
+}
+
+func innermost(err error) error {
+	for errors.Unwrap(err) != nil {
+		err = errors.Unwrap(err)
+	}
+	return err
 }
 
 var unsafeInFileName = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)
