@@ -345,13 +345,12 @@ func (c *clipper) clipList(items []measured, limit int) ([]any, int) {
 	marker := func(clipped int) string {
 		return fmt.Sprintf("... [clipped %d items; original %d items] ...", clipped, len(items))
 	}
-	room := limit - 2 // the brackets
-	itemLimit := room
+	itemLimit := limit - 2 // the brackets
 	if len(items) > 1 {
-		room -= jsonLen(marker(len(items))) + 1
-		// Half of that, so that a long item at each end fits. adk-python allows
-		// an item half of limit, and then the second one never fits.
-		itemLimit = (room - 1) / 2
+		// Half of what the marker leaves, so that a long item at each end fits.
+		// adk-python allows an item half of limit, and then the second one
+		// never fits.
+		itemLimit = (limit - 4 - jsonLen(marker(len(items)))) / 2
 	}
 
 	var head, tail []any // tail starts with the last item
@@ -363,10 +362,10 @@ func (c *clipper) clipList(items []measured, limit int) ([]any, int) {
 		item, ok := cut[next]
 		if !ok {
 			item.value, item.chars = c.clip(items[next], itemLimit)
-			if item.chars > room && itemLimit >= 100 {
-				// The item has too many fields. adk-python drops it, which leaves
-				// nothing of a list of such items. With less than 100 characters
-				// there would be little to see next to the marker in the text.
+			if item.chars > itemLimit && itemLimit >= 100 {
+				// The item has too many fields. adk-python can lose all items of a
+				// list this way. In less than 100 characters there would be little
+				// to see next to the marker in the text.
 				full, _ := encodeJSON(items[next].value)
 				text := c.clipString(full, itemLimit)
 				item.value, item.chars = text, jsonLen(text)

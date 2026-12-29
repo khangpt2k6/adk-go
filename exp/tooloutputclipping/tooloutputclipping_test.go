@@ -255,7 +255,7 @@ func TestClip(t *testing.T) {
 	// wide takes 711 characters even if every value is cut.
 	wide := map[string]any{}
 	for i := range 60 {
-		wide[fmt.Sprintf("key_%02d", i)] = i
+		wide[fmt.Sprintf("key_%02d", i)] = float64(i)
 	}
 	wideJSON := toJSON(t, wide)
 	for _, tc := range []struct {
@@ -461,6 +461,22 @@ func TestClip(t *testing.T) {
 				wideJSON[:22] + clippedChars(667, 711) + wideJSON[689:],
 				clippedItems(1, 3),
 				wideJSON[:22] + clippedChars(667, 711) + wideJSON[689:],
+			}},
+		},
+		{
+			name:   "keeps the items at both ends of a list whole when they just fit",
+			cfg:    tooloutputclipping.Config{MaxChars: 1480},
+			result: map[string]any{"rows": []any{wide, wide, wide}},
+			want:   map[string]any{"rows": []any{wide, clippedItems(1, 3), wide}},
+		},
+		{
+			name:   "keeps two items as text rather than one whole",
+			cfg:    tooloutputclipping.Config{MaxChars: 1479},
+			result: map[string]any{"rows": []any{wide, wide, wide}},
+			want: map[string]any{"rows": []any{
+				wideJSON[:282] + clippedChars(146, 711) + wideJSON[428:],
+				clippedItems(1, 3),
+				wideJSON[:282] + clippedChars(146, 711) + wideJSON[428:],
 			}},
 		},
 		{
