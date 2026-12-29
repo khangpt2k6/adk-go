@@ -21,7 +21,7 @@
 // [Config.MaxChars] characters. Short fields stay whole, and long strings and
 // lists get a marker where something was cut out:
 //
-//	{"status": "ok", "log": "BEGIN ... [clipped 180000 chars; original 200000 chars] ... END"}
+//	{"status": "ok", "log": "BEGIN ... [clipped 180077 chars; original 200000 chars] ... END"}
 //
 // To use it, register it with the runner:
 //
