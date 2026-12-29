@@ -99,16 +99,21 @@ func toolContext(t *testing.T, artifacts agent.Artifacts, callID string) agent.C
 	return agent.NewToolContext(ic, callID, nil, nil)
 }
 
-// afterTool runs the plugin built from cfg on the outcome of a call of
-// toolName. It returns the result the plugin puts in its place, or nil if the
-// plugin leaves the call alone.
-func afterTool(t *testing.T, ctx agent.Context, cfg tooloutputclipping.Config, toolName string, result map[string]any, toolErr error) map[string]any {
+func newPlugin(t *testing.T, cfg tooloutputclipping.Config) *plugin.Plugin {
 	t.Helper()
 	p, err := tooloutputclipping.New(cfg)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	got, err := p.AfterToolCallback()(ctx, namedTool(toolName), nil, result, toolErr)
+	return p
+}
+
+// afterTool runs the plugin built from cfg on the outcome of a call of
+// toolName. It returns the result the plugin puts in its place, or nil if the
+// plugin leaves the call alone.
+func afterTool(t *testing.T, ctx agent.Context, cfg tooloutputclipping.Config, toolName string, result map[string]any, toolErr error) map[string]any {
+	t.Helper()
+	got, err := newPlugin(t, cfg).AfterToolCallback()(ctx, namedTool(toolName), nil, result, toolErr)
 	if err != nil {
 		t.Fatalf("AfterToolCallback() error = %v, want nil", err)
 	}
@@ -836,23 +841,19 @@ func functionCalls(calls ...*genai.FunctionCall) *genai.Content {
 	return c
 }
 
-// run runs one turn of an agent with the plugin that cfg describes and returns
-// the events it stored in the session.
-func run(t *testing.T, agentCfg llmagent.Config, cfg tooloutputclipping.Config) []*session.Event {
+// run runs one turn of an agent with plugins and returns the events it stored
+// in the session.
+func run(t *testing.T, agentCfg llmagent.Config, plugins ...*plugin.Plugin) []*session.Event {
 	t.Helper()
 	agentCfg.Name = "agent"
 	a, err := llmagent.New(agentCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := tooloutputclipping.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
 	sessions := session.InMemoryService()
 	r, err := runner.New(runner.Config{
 		AppName: "app", Agent: a, SessionService: sessions, ArtifactService: artifact.InMemoryService(),
-		AutoCreateSession: true, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
+		AutoCreateSession: true, PluginConfig: runner.PluginConfig{Plugins: plugins},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -889,7 +890,7 @@ func TestRunnerClipsParallelCalls(t *testing.T) {
 		newTool(t, "fetch_log", logs, nil),
 		newTool(t, "run_tests", nil, errors.New("FAIL "+digits)),
 		loadartifactstool.New(),
-	}}, tooloutputclipping.Config{MaxChars: 400, SaveToArtifact: true})
+	}}, newPlugin(t, tooloutputclipping.Config{MaxChars: 400, SaveToArtifact: true}))
 
 	stored := events[2]
 	if n := len(stored.Content.Parts); n != 2 {
@@ -934,10 +935,55 @@ func TestRunnerKeepsStructuredAnswer(t *testing.T) {
 		OutputSchema: &genai.Schema{Type: genai.TypeObject, Properties: map[string]*genai.Schema{
 			"summary": {Type: genai.TypeString},
 		}},
-	}, tooloutputclipping.Config{MaxChars: 100})
+	}, newPlugin(t, tooloutputclipping.Config{MaxChars: 100}))
 
 	if got, want := events[len(events)-1].Content.Parts[0].Text, toJSON(t, answer); got != want {
 		t.Errorf("answer = %q, want %q", got, want)
+	}
+}
+
+// ADK stops at the first callback that returns a result, so one that redacts has
+// to call the plugin for the result to be redacted and clipped.
+func TestRunnerRedactsAndClips(t *testing.T) {
+	clip := newPlugin(t, tooloutputclipping.Config{MaxChars: 400, SaveToArtifact: true}).AfterToolCallback()
+	redactAndClip := func(ctx agent.Context, tl tool.Tool, args, result map[string]any, toolErr error) (map[string]any, error) {
+		redacted := maps.Clone(result)
+		if text, ok := result["text"].(string); ok {
+			redacted["text"] = strings.ReplaceAll(text, "hunter2", "***")
+		}
+		if clipped, err := clip(ctx, tl, args, redacted, toolErr); clipped != nil || err != nil {
+			return clipped, err
+		}
+		return redacted, nil
+	}
+	model := &testutil.MockModel{Responses: []*genai.Content{
+		functionCalls(&genai.FunctionCall{ID: "call-1", Name: "short"}, &genai.FunctionCall{ID: "call-2", Name: "long"}),
+		functionCalls(&genai.FunctionCall{ID: "call-3", Name: "load_artifacts", Args: map[string]any{
+			"artifact_names": []any{"clipped_long_call-2.json"},
+		}}),
+		genai.NewContentFromText("done", genai.RoleModel),
+	}}
+	run(t, llmagent.Config{
+		Model: model,
+		Tools: []tool.Tool{
+			newTool(t, "short", map[string]any{"text": "hunter2"}, nil),
+			newTool(t, "long", map[string]any{"text": "hunter2" + digits}, nil),
+			loadartifactstool.New(),
+		},
+		AfterToolCallbacks: []llmagent.AfterToolCallback{redactAndClip},
+	})
+
+	sent := model.Requests[1].Contents
+	parts := sent[len(sent)-1].Parts
+	if diff := cmp.Diff(map[string]any{"text": "***"}, parts[0].FunctionResponse.Response); diff != "" {
+		t.Errorf("short result mismatch (-want +got):\n%s", diff)
+	}
+	if text, _ := parts[1].FunctionResponse.Response["text"].(string); !strings.HasPrefix(text, "***0123") || !strings.Contains(text, "[clipped ") {
+		t.Errorf("long result has text = %q, want it redacted and clipped", text)
+	}
+	loaded := model.Requests[2].Contents
+	if got, want := loaded[len(loaded)-1].Parts[1].Text, toJSON(t, map[string]any{"text": "***" + digits}); got != want {
+		t.Errorf("artifact = %q, want %q", got, want)
 	}
 }
 

@@ -40,8 +40,12 @@
 // So the plugin does not clip a result that another after-tool callback returns,
 // and when it clips one, the callbacks of later plugins and of the agent do not
 // run. Register it after the plugins that need to see every result, or results
-// in full. Do not leave it to a callback of the agent to redact results: it
-// does not run for the long ones.
+// in full.
+//
+// For the same reason, a callback that redacts results cannot work next to the
+// plugin: a result is either redacted or clipped. To have both, do not register
+// the plugin, but call its [plugin.Plugin.AfterToolCallback] from the callback
+// that redacts, with the redacted result. Then the artifact is redacted too.
 //
 // ADK Go runs no after-tool callbacks for a tool that is a node of a workflow,
 // for what a streaming tool sends in live mode, and for the answer of a
