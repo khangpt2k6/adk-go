@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"math"
 	"strings"
 	"testing"
@@ -252,12 +253,14 @@ func TestClip(t *testing.T) {
 		URL  string `json:"url"`
 		Text string `json:"text"`
 	}
-	// wide takes 711 characters even if every value is cut.
-	wide := map[string]any{}
+	// wide has too many fields to take less than 724 characters.
+	wide := map[string]any{"text": digits}
 	for i := range 60 {
 		wide[fmt.Sprintf("key_%02d", i)] = float64(i)
 	}
 	wideJSON := toJSON(t, wide)
+	wideCut := maps.Clone(wide)
+	wideCut["text"] = "..."
 	for _, tc := range []struct {
 		name   string
 		cfg    tooloutputclipping.Config
@@ -450,33 +453,36 @@ func TestClip(t *testing.T) {
 		{
 			name:   "keeps the only item of a list as text when it does not fit with its values cut",
 			cfg:    tooloutputclipping.Config{MaxChars: 400},
-			result: map[string]any{"rows": []any{wide}},
-			want:   map[string]any{"rows": []any{wideJSON[:145] + clippedChars(421, 711) + wideJSON[566:]}},
+			result: map[string]any{"rows": []any{wide}, "log": digits + digits},
+			want: map[string]any{
+				"rows": []any{wideJSON[:63] + clippedChars(1594, 1721) + wideJSON[1657:]},
+				"log":  digits[:70] + clippedChars(1859, 2000) + digits[929:],
+			},
 		},
 		{
-			name:   "keeps the items at both ends of a list as text when none fits with its values cut",
-			cfg:    tooloutputclipping.Config{MaxChars: 258},
+			name:   "keeps the items at both ends of a list when they just fit with their values cut",
+			cfg:    tooloutputclipping.Config{MaxChars: 1506},
+			result: map[string]any{"rows": []any{wide, wide, wide}},
+			want:   map[string]any{"rows": []any{wideCut, clippedItems(1, 3), wideCut}},
+		},
+		{
+			name:   "keeps two items as text rather than one with its values cut",
+			cfg:    tooloutputclipping.Config{MaxChars: 1505},
 			result: map[string]any{"rows": []any{wide, wide, wide}},
 			want: map[string]any{"rows": []any{
-				wideJSON[:22] + clippedChars(667, 711) + wideJSON[689:],
+				wideJSON[:309] + clippedChars(1103, 1721) + wideJSON[1412:],
 				clippedItems(1, 3),
-				wideJSON[:22] + clippedChars(667, 711) + wideJSON[689:],
+				wideJSON[:309] + clippedChars(1103, 1721) + wideJSON[1412:],
 			}},
 		},
 		{
-			name:   "keeps the items at both ends of a list whole when they just fit",
-			cfg:    tooloutputclipping.Config{MaxChars: 1480},
-			result: map[string]any{"rows": []any{wide, wide, wide}},
-			want:   map[string]any{"rows": []any{wide, clippedItems(1, 3), wide}},
-		},
-		{
-			name:   "keeps two items as text rather than one whole",
-			cfg:    tooloutputclipping.Config{MaxChars: 1479},
+			name:   "keeps items as text of 100 characters",
+			cfg:    tooloutputclipping.Config{MaxChars: 258},
 			result: map[string]any{"rows": []any{wide, wide, wide}},
 			want: map[string]any{"rows": []any{
-				wideJSON[:282] + clippedChars(146, 711) + wideJSON[428:],
+				wideJSON[:22] + clippedChars(1677, 1721) + wideJSON[1699:],
 				clippedItems(1, 3),
-				wideJSON[:282] + clippedChars(146, 711) + wideJSON[428:],
+				wideJSON[:22] + clippedChars(1677, 1721) + wideJSON[1699:],
 			}},
 		},
 		{
@@ -704,7 +710,7 @@ func TestLowMaxChars(t *testing.T) {
 
 func TestArtifactName(t *testing.T) {
 	for _, tc := range []struct{ name, tool, callID, want string }{
-		{"unsafe characters", "/docs//read.page", "call:1/2", "clipped_docs_read.page_call_1_2.json"},
+		{"unsafe characters", "/docs//read.page", "call:1/2/", "clipped_docs_read.page_call_1_2.json"},
 		{"nothing but unsafe characters", "日本", "call-1", "clipped_tool_call-1.json"},
 		{
 			// The hashes keep two long names with the same start apart.
