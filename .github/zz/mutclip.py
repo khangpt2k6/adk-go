@@ -55,6 +55,7 @@ M = [
  ("Go error becomes a result", "			return nil, errortype.With(&clippedError{text, err}, errortype.Attribute(err).Value.AsString())\n", "			_, _ = clippedError{text, err}, errortype.With\n"),
  ("Go error returned whole", "errortype.With(&clippedError{text, err}, ", "errortype.With(err, "),
  ("telemetry gets the type of the clipped error", "errortype.With(&clippedError{text, err}, errortype.Attribute(err).Value.AsString())", "error(&clippedError{text, err}); _ = errortype.With"),
+ ("telemetry gets the Go type of the tool's error", "errortype.Attribute(err).Value.AsString())", "fmt.Sprintf(\"%T\", err))"),
  ("telemetry gets the type of the wrapper", "errortype.Attribute(err).Value.AsString())", "errortype.Attribute(&clippedError{text, err}).Value.AsString())"),
  ("error: Strategy and HeadRatio ignored", "return c.clipString(text, c.MaxChars", "return (&clipper{Strategy: HeadTail, HeadRatio: 0.5}).clipString(text, c.MaxChars"),
  ("error: artifact has only the text", "reference := c.saveArtifact(ctx, t.Name(), full)", 'if e, ok := result["error"].(string); ok && len(result) == 1 { full = e }; reference := c.saveArtifact(ctx, t.Name(), full)'),

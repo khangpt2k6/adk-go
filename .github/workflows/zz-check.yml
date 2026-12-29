@@ -32,7 +32,9 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       - uses: ./.github/actions/setup
-      - run: go test -run '^$' -fuzz FuzzClip -fuzztime 5m ./exp/tooloutputclipping/
+      # By default Go spends up to a minute on making each new input smaller, and
+      # most of the time goes into that.
+      - run: go test -run '^$' -fuzz FuzzClip -fuzztime 10m -fuzzminimizetime 20x ./exp/tooloutputclipping/
   mutants:
     runs-on: ubuntu-latest
     timeout-minutes: 30
