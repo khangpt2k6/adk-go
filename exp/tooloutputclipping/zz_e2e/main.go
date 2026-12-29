@@ -1,5 +1,6 @@
 // Command e2e asks a real model about a tool result that is too long for it,
-// with and without the tooloutputclipping plugin.
+// with and without the tooloutputclipping plugin. It asks the same question
+// several times, each time in a new session, and one more question after it.
 package main
 
 import (
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -28,10 +30,11 @@ import (
 	"google.golang.org/adk/v2/tool/loadartifactstool"
 )
 
-// counting reports how much text each request carries.
+// counting records how much text each request carries.
 type counting struct {
 	model.LLM
 	start time.Time
+	sizes []int
 }
 
 func (c *counting) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
@@ -44,6 +47,7 @@ func (c *counting) GenerateContent(ctx context.Context, req *model.LLMRequest, s
 			}
 		}
 	}
+	c.sizes = append(c.sizes, n)
 	fmt.Printf("  [%4.0fs] model call: contents hold %d characters\n", time.Since(c.start).Seconds(), n)
 	return c.LLM.GenerateContent(ctx, req, stream)
 }
@@ -68,7 +72,10 @@ func main() {
 	name := flag.String("model", "", "")
 	clip := flag.Int("clip", 0, "MaxChars, or 0 to run without the plugin")
 	lines := flag.Int("lines", 400, "")
-	ask := flag.String("ask", "", "")
+	question := flag.String("ask", "", "")
+	want := flag.String("want", "", "text that a right answer has")
+	next := flag.String("then", "", "a second question in the same session")
+	runs := flag.Int("runs", 1, "")
 	flag.Parse()
 	ctx := context.Background()
 
@@ -87,9 +94,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	counted := &counting{LLM: llm}
 	a, err := llmagent.New(llmagent.Config{
 		Name:  "ci_agent",
-		Model: &counting{llm, time.Now()},
+		Model: counted,
 		Instruction: "You answer questions about CI builds in one short sentence. Use fetch_build_log to get a log. " +
 			"If the answer is in a part of the log that was clipped, load the artifact that the result names with load_artifacts, and then answer.",
 		Tools:                 []tool.Tool{fetch, loadartifactstool.New()},
@@ -110,10 +118,43 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("log of %d characters, MaxChars %d\nuser: %s\n", len(text), *clip, *ask)
-	for ev, err := range r.Run(ctx, "user", "session", genai.NewContentFromText(*ask, genai.RoleUser), agent.RunConfig{}) {
+	fmt.Printf("log of %d characters, MaxChars %d\n", len(text), *clip)
+	var right, loaded, sent, sentNext int
+	for i := range *runs {
+		fmt.Printf("run %d\n", i+1)
+		id := fmt.Sprintf("session-%d", i)
+		counted.start, counted.sizes = time.Now(), nil
+		answer, tools, err := ask(ctx, r, id, *question)
 		if err != nil {
 			log.Fatal(err)
+		}
+		if strings.Contains(answer, *want) {
+			right++
+		}
+		if slices.Contains(tools, "load_artifacts") {
+			loaded++
+		}
+		for _, n := range counted.sizes {
+			sent += n
+		}
+		counted.sizes = nil
+		if _, _, err := ask(ctx, r, id, *next); err != nil {
+			log.Fatal(err)
+		}
+		sentNext += counted.sizes[0]
+	}
+	// The characters are averages: of all requests for the question together, and
+	// of the first request for the next question.
+	fmt.Printf("summary: runs=%d right=%d loaded=%d characters=%d next=%d\n", *runs, right, loaded, sent / *runs, sentNext / *runs)
+}
+
+// ask prints what happens, and returns the answer and the names of the tools
+// that the model called.
+func ask(ctx context.Context, r *runner.Runner, sessionID, question string) (answer string, tools []string, err error) {
+	fmt.Printf("user: %s\n", question)
+	for ev, err := range r.Run(ctx, "user", sessionID, genai.NewContentFromText(question, genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			return "", nil, err
 		}
 		if ev.Content == nil {
 			continue
@@ -121,6 +162,7 @@ func main() {
 		for _, p := range ev.Content.Parts {
 			switch {
 			case p.FunctionCall != nil:
+				tools = append(tools, p.FunctionCall.Name)
 				fmt.Printf("  call %s(%v)\n", p.FunctionCall.Name, p.FunctionCall.Args)
 			case p.FunctionResponse != nil:
 				s := fmt.Sprint(p.FunctionResponse.Response)
@@ -134,8 +176,10 @@ func main() {
 				}
 				fmt.Printf("  result of %s: %s\n", p.FunctionResponse.Name, strings.ReplaceAll(s, "\n", " | "))
 			case p.Text != "" && !p.Thought:
-				fmt.Printf("agent: %s\n", strings.TrimSpace(p.Text))
+				answer = strings.TrimSpace(p.Text)
+				fmt.Printf("agent: %s\n", answer)
 			}
 		}
 	}
+	return answer, tools, nil
 }
