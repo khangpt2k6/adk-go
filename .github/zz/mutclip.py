@@ -59,7 +59,7 @@ M = [
  ("telemetry gets the type of the wrapper", "errortype.Attribute(err).Value.AsString())", "errortype.Attribute(&clippedError{text, err}).Value.AsString())"),
  ("error: Strategy and HeadRatio ignored", "return c.clipString(text, c.MaxChars", "return (&clipper{Strategy: HeadTail, HeadRatio: 0.5}).clipString(text, c.MaxChars"),
  ("error: artifact has only the text", "reference := c.saveArtifact(ctx, t.Name(), full)", 'if e, ok := result["error"].(string); ok && len(result) == 1 { full = e }; reference := c.saveArtifact(ctx, t.Name(), full)'),
- ("error result becomes a Go error", "		if err != nil {\n			// Telemetry still gets", "		if err = cmp.Or(err, errors.New(text)); true {\n			// Telemetry still gets"),
+ ("error result becomes a Go error", 'return map[string]any{"error": text}, nil', "return nil, errors.New(text)"),
  ("clipped error does not unwrap", "func (e *clippedError) Unwrap() error { return e.err }", "func (e *clippedError) Unwrap() error { return nil }"),
  ("clipped error keeps its text", "func (e *clippedError) Error() string { return e.text }", "func (e *clippedError) Error() string { return e.err.Error() }"),
  ("error: no hint", "jsonLen(hint)+len(`\"\"`)) + hint", "jsonLen(hint)+len(`\"\"`))"),
@@ -253,3 +253,5 @@ with ThreadPoolExecutor(int(os.environ.get("MUT_WORKERS", "3"))) as ex:
 for n, r in res:
     print(f"{'  ' if r.startswith('killed') else '!!'} {n}: {r}")
 print(len(res), "mutants,", sum(r.startswith("killed") for _, r in res), "killed")
+if any(r.startswith(("BAD MUTANT", "BUILD FAILED")) for _, r in res):
+    sys.exit("some mutants tested nothing")
