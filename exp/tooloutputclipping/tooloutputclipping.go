@@ -200,68 +200,103 @@ func (c *clipper) afterTool(ctx agent.Context, t tool.Tool, _, result map[string
 	// maps, slices, strings and values that are not worth cutting, and none of
 	// it is shared with the tool.
 	decoded, err := converters.ToMapStructure(result)
-	if err != nil || jsonLen(decoded, c.MaxChars) <= c.MaxChars {
+	if err != nil || len(decoded) == 0 {
 		// JSON cannot hold the result after an error. Then there is nothing to
 		// measure, and it is up to the flow what becomes of it.
 		return nil, nil
 	}
-
 	full := encodeJSON(decoded)
+	if utf8.RuneCountInString(full) <= c.MaxChars {
+		return nil, nil
+	}
+
 	reference := c.saveArtifact(ctx, t.Name(), full)
 	limit := c.MaxChars
 	if reference != nil {
-		limit -= jsonLen(reference, limit) - 1 // its braces go, and a comma comes
+		limit -= jsonLen(reference) - 1 // its braces go, and a comma comes
 	}
-	clipped := c.clipMap(decoded, max(limit, 0))
+	clipped, chars := c.clipMap(measure(decoded).fields, limit)
+	if chars > limit {
+		return c.preview(decoded, full, reference), nil
+	}
 	maps.Copy(clipped, reference)
-	if jsonLen(clipped, c.MaxChars) > c.MaxChars {
-		clipped = c.preview(decoded, full, reference)
-	}
 	return clipped, nil
 }
 
-// clip returns v, a decoded JSON value, cut to at most limit characters of
-// JSON. Where limit has no room for a marker, the outcome can be longer.
-func (c *clipper) clip(v any, limit int) any {
-	if jsonLen(v, limit) <= limit {
-		return v
-	}
-	switch v := v.(type) {
-	case string:
-		return c.clipString(v, limit)
-	case []any:
-		return c.clipList(v, limit)
+// measured is a decoded JSON value whose parts are measured too, so that
+// cutting it does not have to measure a nested part again at every level.
+type measured struct {
+	value  any
+	chars  int                 // that value takes as JSON
+	fields map[string]measured // if value is a map[string]any
+	items  []measured          // if value is a []any
+}
+
+func measure(value any) measured {
+	m := measured{value: value}
+	switch value := value.(type) {
 	case map[string]any:
-		return c.clipMap(v, limit)
+		m.chars = 2 + max(len(value)-1, 0) // the braces and the commas
+		m.fields = make(map[string]measured, len(value))
+		for k, v := range value {
+			m.fields[k] = measure(v)
+			m.chars += jsonLen(k) + 1 + m.fields[k].chars // the colon
+		}
+	case []any:
+		m.chars = 2 + max(len(value)-1, 0) // the brackets and the commas
+		m.items = make([]measured, len(value))
+		for i, v := range value {
+			m.items[i] = measure(v)
+			m.chars += m.items[i].chars
+		}
 	default:
-		return v
+		m.chars = jsonLen(value)
+	}
+	return m
+}
+
+// clip returns m's value cut to at most limit characters of JSON, and how many
+// it takes. That can be more where limit has no room for a marker.
+func (c *clipper) clip(m measured, limit int) (value any, chars int) {
+	s, isString := m.value.(string)
+	switch {
+	case m.chars <= limit:
+		return m.value, m.chars
+	case isString:
+		s = c.clipString(s, limit)
+		return s, jsonLen(s)
+	case len(m.fields) > 0:
+		return c.clipMap(m.fields, limit)
+	case len(m.items) > 0:
+		return c.clipList(m.items, limit)
+	default:
+		return m.value, m.chars
 	}
 }
 
-// clipMap cuts the values of m. It goes from the smallest value to the
+// clipMap cuts the values of a map. It goes from the smallest value to the
 // largest and offers each an equal share of the room that is left, so short
 // values stay whole and long ones use what the short ones do not need.
-func (c *clipper) clipMap(m map[string]any, limit int) map[string]any {
-	left := limit - 1 // the braces, less the comma that the last field lacks
-	sizes := make(map[string]int, len(m))
-	for k, v := range m {
-		left -= jsonLen(k, limit) + 2 // the colon and the comma
-		sizes[k] = jsonLen(v, limit)
+func (c *clipper) clipMap(fields map[string]measured, limit int) (map[string]any, int) {
+	left := limit - 1 - len(fields) // the braces and the commas
+	for k := range fields {
+		left -= jsonLen(k) + 1 // the colon
 	}
-	keys := slices.SortedFunc(maps.Keys(m), func(a, b string) int {
-		return cmp.Or(cmp.Compare(sizes[a], sizes[b]), strings.Compare(a, b))
+	keys := slices.SortedFunc(maps.Keys(fields), func(a, b string) int {
+		return cmp.Or(cmp.Compare(fields[a].chars, fields[b].chars), strings.Compare(a, b))
 	})
-	out := make(map[string]any, len(m))
+	out := make(map[string]any, len(fields))
 	for i, k := range keys {
-		out[k] = c.clip(m[k], max(left, 0)/(len(keys)-i))
-		left -= jsonLen(out[k], limit)
+		value, chars := c.clip(fields[k], left/(len(keys)-i))
+		out[k] = value
+		left -= chars
 	}
-	return out
+	return out, limit - left
 }
 
 // clipList cuts the items of a list and keeps as many as fit, from the ends
 // that the strategy keeps. A marker takes the place of the others.
-func (c *clipper) clipList(items []any, limit int) []any {
+func (c *clipper) clipList(items []measured, limit int) ([]any, int) {
 	marker := func(clipped int) string {
 		return fmt.Sprintf("... [clipped %d items; original %d items] ...", clipped, len(items))
 	}
@@ -270,29 +305,29 @@ func (c *clipper) clipList(items []any, limit int) []any {
 		// Two items of this size fit next to a marker, so a long item at one
 		// end leaves room for the one at the other end. adk-python allows an
 		// item half of limit, which leaves none.
-		itemLimit = (limit - 4 - jsonLen(marker(len(items)), limit)) / 2
+		itemLimit = (limit - 4 - jsonLen(marker(len(items)))) / 2
 	}
 
 	var head, tail []any // tail starts with the last item
-	used := 2            // the brackets
+	chars := 1           // the brackets, less the comma that the last item lacks
 	// Both ends can get to the same item. Cutting it twice would double the
 	// work at every level of a nested list.
-	cut := make(map[int]any)
+	cut := make(map[int]measured)
 	take := func(end *[]any, next int) bool {
 		item, ok := cut[next]
 		if !ok {
-			item = c.clip(items[next], max(itemLimit, 0))
+			item.value, item.chars = c.clip(items[next], itemLimit)
 			cut[next] = item
 		}
-		size := used + jsonLen(item, limit)
+		size := chars + item.chars + 1
 		if clipped := len(items) - len(head) - len(tail) - 1; clipped > 0 {
-			size += 1 + jsonLen(marker(clipped), limit)
+			size += jsonLen(marker(clipped)) + 1
 		}
 		if size > limit {
 			return false
 		}
-		*end = append(*end, item)
-		used += jsonLen(item, limit) + 1
+		*end = append(*end, item.value)
+		chars += item.chars + 1
 		return true
 	}
 	headOpen, tailOpen := c.Strategy != Tail, c.Strategy != Head
@@ -307,9 +342,10 @@ func (c *clipper) clipList(items []any, limit int) []any {
 
 	if clipped := len(items) - len(head) - len(tail); clipped > 0 {
 		head = append(head, marker(clipped))
+		chars += jsonLen(marker(clipped)) + 1
 	}
 	slices.Reverse(tail)
-	return append(head, tail...)
+	return append(head, tail...), chars
 }
 
 // clipString cuts s, which must be too long for limit.
@@ -318,7 +354,7 @@ func (c *clipper) clipString(s string, limit int) string {
 	marker := func(kept int) string {
 		return fmt.Sprintf("... [clipped %d chars; original %d chars] ...", total-kept, total)
 	}
-	if jsonLen(marker(0), limit) > limit {
+	if jsonLen(marker(0)) > limit {
 		// adk-python cuts without a marker here, so the model cannot tell that
 		// the value is not whole.
 		const short = "..."
@@ -333,21 +369,22 @@ func (c *clipper) clipString(s string, limit int) string {
 	}
 	// Search for the first number of characters that is one too many. Each
 	// takes at least one, so there is no need to look beyond limit.
-	return cut(sort.Search(min(total-1, limit), func(i int) bool {
-		return jsonLen(cut(i+1), limit) > limit
+	return cut(sort.Search(min(total, limit), func(i int) bool {
+		return jsonLen(cut(i+1)) > limit
 	}))
 }
 
 // split divides the number of characters or items to keep between the two
 // ends.
 func (c *clipper) split(kept int) (head, tail int) {
-	switch {
-	case c.Strategy == Tail:
-		return 0, kept
-	case c.Strategy == Head || kept < 2:
-		return kept, 0
+	switch c.Strategy {
+	case Head:
+		head = kept
+	case Tail:
+		head = 0
+	default:
+		head = min(max(int(float64(kept)*c.HeadRatio), 1), kept)
 	}
-	head = min(max(int(float64(kept)*c.HeadRatio), 1), kept-1)
 	return head, kept - head
 }
 
@@ -359,15 +396,15 @@ func (c *clipper) preview(result map[string]any, full string, reference map[stri
 	maps.Copy(out, reference)
 	for _, k := range []string{"status", "error", "error_message", "isError"} {
 		v, ok := result[k]
-		if !ok || jsonLen(v, 256) > 256 {
+		if !ok || jsonLen(v) > 256 {
 			continue
 		}
 		out[k] = v
-		if jsonLen(out, c.MaxChars)+len(outputField+`"..."`) > c.MaxChars {
+		if jsonLen(out)+len(outputField+`"..."`) > c.MaxChars {
 			delete(out, k)
 		}
 	}
-	out["output"] = c.clipString(full, max(c.MaxChars-jsonLen(out, c.MaxChars)-len(outputField), 0))
+	out["output"] = c.clipString(full, c.MaxChars-jsonLen(out)-len(outputField))
 	return out
 }
 
@@ -419,42 +456,8 @@ func fileNamePart(s string, maxLen int) string {
 }
 
 // jsonLen returns how many characters v, a decoded JSON value, takes as JSON.
-// It stops counting above limit and returns limit+1, so that measuring a
-// nested value again at every level stays cheap.
-func jsonLen(v any, limit int) int {
-	var n int
-	switch v := v.(type) {
-	case map[string]any:
-		n = 1 // the braces, less the comma that the last field lacks
-		for k, item := range v {
-			n += jsonLen(k, limit-n) + 2 // the colon and the comma
-			if n > limit {
-				break
-			}
-			n += jsonLen(item, limit-n)
-			if n > limit {
-				break
-			}
-		}
-		n = max(n, 2)
-	case []any:
-		n = 1 // the brackets, less the comma that the last item lacks
-		for _, item := range v {
-			n += jsonLen(item, limit-n) + 1 // the comma
-			if n > limit {
-				break
-			}
-		}
-		n = max(n, 2)
-	case string:
-		if len(v)/utf8.UTFMax > limit {
-			return limit + 1 // too long whatever its characters are
-		}
-		n = utf8.RuneCountInString(encodeJSON(v))
-	default:
-		n = len(encodeJSON(v))
-	}
-	return min(n, limit+1)
+func jsonLen(v any) int {
+	return utf8.RuneCountInString(encodeJSON(v))
 }
 
 // encodeJSON returns v, a decoded JSON value, as JSON. Unlike json.Marshal it
