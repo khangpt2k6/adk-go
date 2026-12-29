@@ -1,0 +1,42 @@
+name: check
+on:
+  push:
+    branches: [ci-check]
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: ./.github/actions/setup
+      - run: go build -o /tmp/e2e ./exp/tooloutputclipping/zz_e2e
+      - run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          sudo systemctl stop ollama || true
+          OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_KEEP_ALIVE=60m nohup ollama serve > /tmp/ollama.log 2>&1 &
+          sleep 5
+          ollama pull qwen2.5:7b
+          ollama --version
+      - name: without the plugin
+        run: /tmp/e2e -url http://127.0.0.1:11434/v1 -model qwen2.5:7b -clip 0 -lines 400 -ask "Why did build 4711 fail?"
+      - name: with the plugin, answer at the end of the log
+        run: /tmp/e2e -url http://127.0.0.1:11434/v1 -model qwen2.5:7b -clip 2000 -lines 400 -ask "Why did build 4711 fail?"
+      - name: with the plugin, answer in the clipped middle
+        if: always()
+        run: /tmp/e2e -url http://127.0.0.1:11434/v1 -model qwen2.5:7b -clip 2000 -lines 400 -ask "Which flaky test was retried in build 4711?"
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: ./.github/actions/setup
+      - run: go test -run '^$' -fuzz FuzzClip -fuzztime 5m ./exp/tooloutputclipping/
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: ./.github/actions/setup
+      - run: go test -count=1 ./exp/tooloutputclipping/ && python3 .github/zz/mutclip.py "$PWD" /tmp/mut

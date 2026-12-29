@@ -1,0 +1,188 @@
+"""mutclip.py <adk-go dir> <work dir> [name filter]: applies one change at a time through -overlay and lists the tests that notice."""
+import json, os, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+repo, work = sys.argv[1], sys.argv[2]
+only = sys.argv[3] if len(sys.argv) > 3 else ""
+pkg = repo + "/exp/tooloutputclipping"
+src = pkg + "/tooloutputclipping.go"
+code = open(src, encoding="utf-8", newline="").read()
+M = [
+ # New
+ ("MaxChars default 20,001", "cmp.Or(cfg.MaxChars, 20_000)", "cmp.Or(cfg.MaxChars, 20_001)"),
+ ("MaxChars default 19,999", "cmp.Or(cfg.MaxChars, 20_000)", "cmp.Or(cfg.MaxChars, 19_999)"),
+ ("Strategy default Head", "cmp.Or(cfg.Strategy, HeadTail)", "cmp.Or(cfg.Strategy, Head)"),
+ ("HeadRatio default 0.6", "cmp.Or(cfg.HeadRatio, 0.5)", "cmp.Or(cfg.HeadRatio, 0.6)"),
+ ("MaxArtifactBytes default 20 MiB + 1", "cmp.Or(cfg.MaxArtifactBytes, 20<<20)", "cmp.Or(cfg.MaxArtifactBytes, 20<<20+1)"),
+ ("no check for negative MaxChars", "if cfg.MaxChars < 0 {", "if false {"),
+ ("no check for unknown Strategy", "if !slices.Contains([]Strategy{HeadTail, Head, Tail}, cfg.Strategy) {", "if false {"),
+ ("HeadRatio may be negative", "cfg.HeadRatio <= 0 || ", ""),
+ ("HeadRatio may be 1", "cfg.HeadRatio >= 1", "cfg.HeadRatio > 1"),
+ ("HeadRatio may be NaN", " || math.IsNaN(cfg.HeadRatio)", " || (false && math.IsNaN(cfg.HeadRatio))"),
+ ("no logger by default", "if cfg.Logger == nil {", "if false {"),
+ ("ToolNames not copied", "cfg.ToolNames = slices.Clone(cfg.ToolNames)", ""),
+ ("ExcludedToolNames not copied", "append(slices.Clone(cfg.ExcludedToolNames),", "append(cfg.ExcludedToolNames,"),
+ ("set_model_response clipped", '"set_model_response", "load_artifacts")', '"load_artifacts")'),
+ ("load_artifacts clipped", '"set_model_response", "load_artifacts")', '"set_model_response")'),
+ ("DefaultName unused", "cmp.Or(cfg.Name, DefaultName)", "cfg.Name"),
+ ("Name ignored", "cmp.Or(cfg.Name, DefaultName)", "DefaultName"),
+ # afterTool
+ ("ExcludedToolNames ignored", "slices.Contains(c.ExcludedToolNames, t.Name()) || ", ""),
+ ("empty ToolNames means none", "len(c.ToolNames) > 0 && ", ""),
+ ("ToolNames ignored", " || len(c.ToolNames) > 0 && !slices.Contains(c.ToolNames, t.Name())", ""),
+ ("errors left alone", '''		text, _ := toolinternal.ModelErrorText(t.Name(), err)
+		result = map[string]any{"error": text}
+''', '''		_ = toolinternal.ModelErrorText
+		return nil, nil
+'''),
+ ("raw error text", "text, _ := toolinternal.ModelErrorText(t.Name(), err)", "text := err.Error(); _ = toolinternal.ModelErrorText"),
+ ("JSON failure returned", '''		// JSON cannot hold the result after an error. Then there is nothing to
+		// measure, and it is up to the flow what becomes of it.
+		return nil, nil
+''', "		return nil, err\n"),
+ ("JSON failure ignored", "if err != nil || len(decoded) == 0 {", "if err == nil && len(decoded) == 0 {"),
+ ("empty result handled as any", "if err != nil || len(decoded) == 0 {", "if err != nil {"),
+ ("limit measured in bytes", "utf8.RuneCountInString(full) <= c.MaxChars", "len(full) <= c.MaxChars"),
+ ("exactly MaxChars is clipped", "utf8.RuneCountInString(full) <= c.MaxChars", "utf8.RuneCountInString(full) < c.MaxChars"),
+ ("MaxChars + 1 is left alone", "utf8.RuneCountInString(full) <= c.MaxChars", "utf8.RuneCountInString(full) <= c.MaxChars+1"),
+ ("no artifact also costs room", "	if reference != nil {\n", "	if true {\n"),
+ ("artifact fields not counted", "limit -= jsonLen(reference) - 1", "limit -= 0"),
+ ("artifact fields counted one short", "limit -= jsonLen(reference) - 1", "limit -= jsonLen(reference) - 2"),
+ ("artifact fields counted one long", "limit -= jsonLen(reference) - 1", "limit -= jsonLen(reference)"),
+ ("no preview", "	if chars > limit {\n", "	if chars > limit && false {\n"),
+ ("preview when it fits exactly", "	if chars > limit {\n", "	if chars >= limit {\n"),
+ ("artifact fields left out", "	maps.Copy(clipped, reference)\n", ""),
+ # measure
+ ("empty map measured one short", "m.chars = 2 + max(len(value)-1, 0) // the braces and the commas", "m.chars = 1 + len(value)"),
+ ("empty list measured one short", "m.chars = 2 + max(len(value)-1, 0) // the brackets and the commas", "m.chars = 1 + len(value)"),
+ ("map measured without colons", "jsonLen(k) + 1 + m.fields[k].chars", "jsonLen(k) + m.fields[k].chars"),
+ ("map measured one long", "jsonLen(k) + 1 + m.fields[k].chars", "jsonLen(k) + 2 + m.fields[k].chars"),
+ ("list measured without commas", "m.chars = 2 + max(len(value)-1, 0) // the brackets and the commas", "m.chars = 2"),
+ # clip
+ ("value of exactly limit cut", "case m.chars <= limit:", "case m.chars < limit:"),
+ ("strings not cut", "	case isString:\n", "	case isString && false:\n"),
+ ("maps not cut", "	case len(m.fields) > 0:\n", "	case false:\n"),
+ ("lists not cut", "	case len(m.items) > 0:\n", "	case false:\n"),
+ ("empty map cut", "	case len(m.fields) > 0:\n", "	case m.fields != nil:\n"),
+ ("empty list cut", "	case len(m.items) > 0:\n", "	case m.items != nil:\n"),
+ # clipMap
+ ("map: one more character", "left := limit - 1 - len(fields)", "left := limit - len(fields)"),
+ ("map: one less character", "left := limit - 1 - len(fields)", "left := limit - 2 - len(fields)"),
+ ("map: commas not counted", "left := limit - 1 - len(fields)", "left := limit - 2"),
+ ("map: colons not counted", "left -= jsonLen(k) + 1", "left -= jsonLen(k)"),
+ ("map: not from the smallest", "cmp.Compare(fields[a].chars, fields[b].chars)", "cmp.Compare(fields[b].chars, fields[a].chars)"),
+ ("map: ties in random order", ", strings.Compare(a, b))", ")"),
+ ("map: fixed shares", "left/(len(keys)-i)", "left/(len(keys)-0*i)"),
+ ("map: used room not subtracted", "		left -= chars\n", "		_ = chars\n"),
+ # clipList
+ ("list: item limit for one is one long", "itemLimit := limit - 2 // the brackets", "itemLimit := limit - 1"),
+ ("list: item limit for one is one short", "itemLimit := limit - 2 // the brackets", "itemLimit := limit - 3"),
+ ("list: one item limited as many", "	if len(items) > 1 {\n", "	if true {\n"),
+ ("list: item limit half of limit", "itemLimit = (limit - 4 - jsonLen(marker(len(items)))) / 2", "itemLimit = limit / 2"),
+ ("list: item limit one long", "itemLimit = (limit - 4 - jsonLen(marker(len(items)))) / 2", "itemLimit = (limit - 2 - jsonLen(marker(len(items)))) / 2"),
+ ("list: item limit one short", "itemLimit = (limit - 4 - jsonLen(marker(len(items)))) / 2", "itemLimit = (limit - 6 - jsonLen(marker(len(items)))) / 2"),
+ ("list: items cut twice", "			cut[next] = item\n", ""),
+ ("list: starts one long", "chars := 1           //", "chars := 2 //"),
+ ("list: starts one short", "chars := 1           //", "chars := 0 //"),
+ ("list: item comma not counted for fit", "size := chars + item.chars + 1", "size := chars + item.chars"),
+ ("list: marker always counted", "clipped := len(items) - len(head) - len(tail) - 1; clipped > 0", "clipped := len(items) - len(head) - len(tail) - 1; clipped >= 0"),
+ ("list: marker never counted", "			size += jsonLen(marker(clipped)) + 1\n", "			_ = clipped\n"),
+ ("list: marker comma not counted", "			size += jsonLen(marker(clipped)) + 1\n", "			size += jsonLen(marker(clipped))\n"),
+ ("list: exact fit refused", "		if size > limit {", "		if size >= limit {"),
+ ("list: one over accepted", "		if size > limit {", "		if size > limit+1 {"),
+ ("list: item comma not added", "		chars += item.chars + 1\n", "		chars += item.chars\n"),
+ ("list: Tail keeps the head", "headOpen, tailOpen := c.Strategy != Tail,", "headOpen, tailOpen := true,"),
+ ("list: Head keeps the tail", "c.Strategy != Tail, c.Strategy != Head", "c.Strategy != Tail, true"),
+ ("list: head stops with the tail", "(wantHead > len(head) || !tailOpen)", "wantHead > len(head)"),
+ ("list: head without the ratio", "wantHead > len(head) || !tailOpen", "wantHead >= 0"),
+ ("list: marker without a cut", "clipped := len(items) - len(head) - len(tail); clipped > 0", "clipped := len(items) - len(head) - len(tail); clipped >= 0"),
+ ("list: no marker", "		head = append(head, marker(clipped))\n", ""),
+ ("list: marker not in the count", "		chars += jsonLen(marker(clipped)) + 1\n", ""),
+ ("list: tail reversed", "	slices.Reverse(tail)\n", ""),
+ # clipString
+ ("string: always the full marker", "if jsonLen(marker(0)) > limit {", "if false {"),
+ ("string: short marker sooner", "if jsonLen(marker(0)) > limit {", "if jsonLen(marker(0)) >= limit {"),
+ ("string: three characters cut", "		if total <= len(short) {\n			return s\n		}\n", ""),
+ ("string: four characters kept", "if total <= len(short) {", "if total <= len(short)+1 {"),
+ ("string: one character too many", "return jsonLen(cut(i+1)) > limit", "return jsonLen(cut(i)) > limit"),
+ ("string: one character too few", "return jsonLen(cut(i+1)) > limit", "return jsonLen(cut(i+1)) >= limit"),
+ ("string: marker counts wrong", "total-kept, total)", "kept, total)"),
+ ("string: search stops early", "sort.Search(min(total, limit),", "sort.Search(min(total, limit)/2,"),
+ # split
+ ("split: Head ignored", "		head = kept\n", "		head = kept / 2\n"),
+ ("split: Tail ignored", "		head = 0\n", "		head = kept / 2\n"),
+ ("split: head may be empty", "min(max(int(float64(kept)*c.HeadRatio), 1), kept)", "min(int(float64(kept)*c.HeadRatio), kept)"),
+ ("split: one from the head when none is kept", "min(max(int(float64(kept)*c.HeadRatio), 1), kept)", "max(int(float64(kept)*c.HeadRatio), 1)"),
+ ("split: HeadRatio ignored", "int(float64(kept)*c.HeadRatio)", "kept/2"),
+ ("string: three characters or more cut", "if total <= len(short) {", "if total < len(short) {"),
+ # preview
+ ("preview: missing fields as null", "if !ok || jsonLen(v) > 256 {", "if _ = ok; jsonLen(v) > 256 {"),
+ ("preview: field limit 255", "jsonLen(v) > 256 {", "jsonLen(v) > 255 {"),
+ ("preview: field limit 257", "jsonLen(v) > 256 {", "jsonLen(v) > 257 {"),
+ ("preview: no status", '[]string{"status", ', '[]string{'),
+ ("preview: no error", '"error", "error_message"', '"error_message"'),
+ ("preview: no error_message", '"error", "error_message"', '"error"'),
+ ("preview: no isError", ', "isError"}', '}'),
+ ("preview: field kept without room", "			delete(out, k)\n", ""),
+ ("preview: room one long", "len(outputField+`\"...\"`) > c.MaxChars", "len(outputField+`\"...\"`) > c.MaxChars+1"),
+ ("preview: room one short", "len(outputField+`\"...\"`) > c.MaxChars", "len(outputField+`\"...\"`) >= c.MaxChars"),
+ ("preview: no artifact fields", "	maps.Copy(out, reference)\n", ""),
+ ("preview: output too long", "c.clipString(full, c.MaxChars-jsonLen(out)-len(outputField))", "c.clipString(full, c.MaxChars-jsonLen(out))"),
+ # saveArtifact
+ ("artifact saved unasked", "	if !c.SaveToArtifact {\n", "	if false {\n"),
+ ("no check for the artifact service", "	case artifacts == nil:\n", "	case false:\n"),
+ ("artifact of exactly MaxArtifactBytes refused", "len(full) > c.MaxArtifactBytes", "len(full) >= c.MaxArtifactBytes"),
+ ("artifact size not checked", "case c.MaxArtifactBytes >= 0 && len(full) > c.MaxArtifactBytes:", "case false:"),
+ ("artifact size in characters", "len(full) > c.MaxArtifactBytes", "utf8.RuneCountInString(full) > c.MaxArtifactBytes"),
+ ("negative MaxArtifactBytes refuses all", "c.MaxArtifactBytes >= 0 && ", ""),
+ ("artifact as a JSON blob", "genai.NewPartFromText(full)", 'genai.NewPartFromBytes([]byte(full), "application/json")'),
+ ("artifact save error ignored", "saveErr != nil {", "saveErr != nil && false {"),
+ ("artifact not saved", "if _, saveErr := artifacts.Save(ctx, name, genai.NewPartFromText(full)); saveErr != nil {", "if saveErr := error(nil); genai.NewPartFromText == nil {"),
+ ("artifact service error logged in full", '			err = fmt.Errorf("artifact service error of type %T", innermost(saveErr))\n', "			err = saveErr; _ = innermost\n"),
+ ("type of the wrapping error logged", "innermost(saveErr))", "saveErr); _ = innermost(saveErr)"),
+ ("no record of the failure", '''		c.Logger.WarnContext(ctx, "full tool output not saved as an artifact",
+			"tool", toolName, "function_call_id", ctx.FunctionCallID(), "error", err)
+''', ""),
+ ("reference to an unsaved artifact", '''"function_call_id", ctx.FunctionCallID(), "error", err)
+		return nil
+''', '''"function_call_id", ctx.FunctionCallID(), "error", err)
+'''),
+ # names and JSON
+ ("name: unsafe characters kept", 'unsafeInFileName.ReplaceAllString(s, "_")', "s"),
+ ("name: not trimmed", 'strings.Trim(unsafeInFileName.ReplaceAllString(s, "_"), "_")', 'unsafeInFileName.ReplaceAllString(s, "_")'),
+ ("name: longest is hashed", "if len(safe) > maxLen {", "if len(safe) >= maxLen {"),
+ ("name: cut without a hash", "safe = safe[:maxLen-len(hash)] + hash", "safe = safe[:maxLen]; _ = hash"),
+ ("name: may be empty", 'cmp.Or(safe, "tool")', "safe"),
+ ("JSON: <, > and & escaped", "	enc.SetEscapeHTML(false)\n", ""),
+ ("JSON: trailing newline", 'strings.TrimSuffix(b.String(), "\\n")', "b.String()"),
+]
+names = set(open(only, encoding="utf-8").read().splitlines()) if os.path.isfile(only) else None
+M = [m for m in M if (m[0] in names if names is not None else only in m[0])]
+def run(i):
+    name, old, new = M[i]
+    if code.count(old) != 1:
+        return name, "BAD MUTANT: %d matches" % code.count(old)
+    d = f"{work}/m{i}"; os.makedirs(d, exist_ok=True)
+    open(d + "/a.go", "w", encoding="utf-8", newline="").write(code.replace(old, new))
+    json.dump({"Replace": {src: d + "/a.go"}}, open(d + "/o.json", "w"))
+    try:
+        r = subprocess.run(["go", "test", "-overlay", d + "/o.json", "-vet=off", "-count=1", "-timeout", "20s", "./exp/tooloutputclipping/"],
+                           cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+    except subprocess.TimeoutExpired:
+        return name, "TIMEOUT"
+    out = r.stdout + r.stderr
+    if r.returncode == 0:
+        return name, "SURVIVED"
+    if "[build failed]" in out or "[setup failed]" in out:
+        return name, "BUILD FAILED: " + " ".join(out.split())[:200]
+    fails = re.findall(r"^\s*--- FAIL: (\S+)", out, re.M)
+    leaf = [f for f in fails if not any(o.startswith(f + "/") for o in fails)]
+    if "test timed out" in out:
+        leaf.append("(timed out)")
+    if re.search(r"^panic: (?!test timed out)", out, re.M):
+        leaf.append("(panic)")
+    return name, "killed by " + ", ".join(leaf[:4]) + (f" and {len(leaf)-4} more" if len(leaf) > 4 else "")
+with ThreadPoolExecutor(4) as ex:
+    res = list(ex.map(run, range(len(M))))
+for n, r in res:
+    print(f"{'  ' if r.startswith('killed') else '!!'} {n}: {r}")
+print(len(res), "mutants,", sum(r.startswith("killed") for _, r in res), "killed")
