@@ -32,21 +32,24 @@
 //	r, err := runner.New(runner.Config{..., PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{p}}})
 //
 // With [Config.SaveToArtifact], the full result is saved as an artifact that
-// the clipped result names, so an agent with the tool from loadartifactstool
-// can still read all of it. That tool puts the whole artifact into the next
-// model request, and the plugin does not clip it there.
+// the clipped result names, so an agent with the tool of
+// [google.golang.org/adk/v2/tool/loadartifactstool] can still read all of it.
+// That tool puts the whole artifact into the next model request, and the plugin
+// does not clip it there. Without an artifact, what was cut out is gone, because
+// the session has only the clipped result.
 //
 // ADK stops at the first after-tool callback that returns a result or an error.
 // So the plugin does not clip a result that another after-tool callback returns,
 // and when it clips one, the after-tool callbacks of later plugins and of the
 // agent do not run. Register it after the plugins that need to see every result,
-// or results in full.
+// such as those of [google.golang.org/adk/v2/plugin/retryandreflect] and
+// [google.golang.org/adk/v2/plugin/loggingplugin].
 //
-// Redact results and errors before they are clipped. Later, the artifact still
-// has the full text, and part of a secret can be left next to a marker. Do not
-// register the plugin next to an after-tool callback that redacts, because once
-// one of them returns a result, the other does not run. Call the plugin from that
-// callback instead:
+// If you redact results and errors, do it before they are clipped. Afterwards,
+// the artifact still has the full text, and part of a secret can be left next to
+// a marker. Do not register the plugin next to an after-tool callback that
+// redacts, because once one of them returns a result, the other does not run.
+// Call the plugin from that callback instead:
 //
 //	func redactAndClip(ctx agent.Context, t tool.Tool, args, result map[string]any, err error) (map[string]any, error) {
 //		result, err = redact(result, err)
@@ -62,8 +65,10 @@
 // a panic, and the model gets its value and stack.
 //
 // ADK Go runs no after-tool callbacks for a tool that is a node of a workflow,
-// for what a streaming tool sends in live mode, and for the answer of a
-// sub-agent in task mode, so those are not clipped. adk-python clips the first.
+// for what a streaming tool sends in live mode, for the answer of a sub-agent in
+// task mode, for a result that the application sends for a long-running call, and
+// for a call of a tool that does not exist, unless a before-tool callback answers
+// it. So those are not clipped. adk-python clips the first.
 //
 // It is a port of adk-python's ToolOutputClippingPlugin
 // (src/google/adk/plugins/_tool_output_clipping_plugin.py).
@@ -105,40 +110,42 @@ const DefaultName = "tool_output_clipping_plugin"
 type Strategy string
 
 const (
-	// HeadTail keeps both ends and cuts out the middle. [Config.HeadRatio]
-	// divides what is kept between them.
-	HeadTail Strategy = "head_tail"
-	// Head keeps the beginning.
-	Head Strategy = "head"
-	// Tail keeps the end.
-	Tail Strategy = "tail"
+	// StrategyHeadTail keeps both ends and cuts out the middle.
+	// [Config.HeadRatio] divides what is kept between them.
+	StrategyHeadTail Strategy = "head_tail"
+	// StrategyHead keeps the beginning.
+	StrategyHead Strategy = "head"
+	// StrategyTail keeps the end.
+	StrategyTail Strategy = "tail"
 )
 
 // Config configures the plugin returned by [New]. The zero Config clips the
 // results of all tools to 20,000 characters and keeps both ends.
 type Config struct {
 	// MaxChars is how many characters the JSON of a result may take. A longer
-	// result is clipped, and a result within it is left alone. Zero means
-	// 20,000.
+	// result is clipped. A result within it is left alone, and so is one that
+	// JSON cannot hold, such as one with a NaN. Zero means 20,000.
 	//
-	// Characters are Unicode code points, and <, > and & count as one each,
-	// although json.Marshal escapes them. adk-python also counts a space after
-	// each comma and colon. What the plugin adds to a clipped result counts
-	// too. That can take up to 450 characters, so with a lower MaxChars a
-	// clipped result can be longer than MaxChars.
+	// Characters are Unicode code points of the JSON that SaveToArtifact saves.
+	// It does not escape <, > and &, and unlike adk-python's it has no spaces
+	// after commas and colons. What the plugin adds to a clipped result counts
+	// too. That can take up to 450 characters with SaveToArtifact and 60
+	// without, so with a lower MaxChars a clipped result can be longer than
+	// MaxChars.
 	MaxChars int
 
 	// Strategy is which part of a long string or list to keep. Empty means
-	// [HeadTail].
+	// [StrategyHeadTail].
 	Strategy Strategy
 
-	// HeadRatio is the share of what [HeadTail] keeps that comes from the
-	// beginning. Zero means 0.5. Any other value must be between 0 and 1,
+	// HeadRatio is the share of what [StrategyHeadTail] keeps that comes from
+	// the beginning. Zero means 0.5. Any other value must be between 0 and 1,
 	// exclusive.
 	HeadRatio float64
 
 	// ToolNames are the tools whose results are clipped. Empty means all
-	// tools. In adk-python an empty list means none.
+	// tools, as the zero value of a Go field should. In adk-python an empty
+	// list means none.
 	ToolNames []string
 
 	// ExcludedToolNames are tools whose results are not clipped, even if
@@ -147,14 +154,17 @@ type Config struct {
 	// the user, such as an agenttool with SkipSummarization.
 	//
 	// The results of set_model_response and load_artifacts are never clipped,
-	// because ADK reads them back.
+	// because ADK reads them back. Their errors are, unless an on-tool-error
+	// callback makes a result of them.
 	ExcludedToolNames []string
 
 	// SaveToArtifact saves the full JSON of each clipped result as a text
-	// artifact in the session. The clipped result then has the artifact's name
-	// under "_clipped_artifact" and a note about it for the model under
+	// artifact in the session, for which the runner needs an ArtifactService.
+	// The clipped result then has the artifact's name under
+	// "_clipped_artifact" and a note about it for the model under
 	// "_clipped_hint". If the call failed, the note is at the end of the error
-	// instead. A result that cannot be saved is clipped without them.
+	// instead. A result that cannot be saved is clipped without them, and only
+	// Logger is told.
 	//
 	// A Claude model does not get the note with a result that has text or a list
 	// under "content", because model/anthropicmodel sends nothing else of it.
@@ -164,14 +174,15 @@ type Config struct {
 	SaveToArtifact bool
 
 	// MaxArtifactBytes is the size of the largest result that SaveToArtifact
-	// saves. Zero means 20 MiB, and a negative value means no limit.
+	// saves. Zero means 20 MiB, and a negative value means no limit, which is
+	// None in adk-python.
 	MaxArtifactBytes int
 
 	// Logger receives a WARN record when SaveToArtifact cannot save a result.
 	// The record has the tool's name, the function call ID and the reason. It
 	// has nothing from the result, and only the type of an error that the
 	// artifact service returned. Nil records nothing. adk-python logs to its
-	// module's logger.
+	// module's logger, and ADK Go has none.
 	Logger *slog.Logger
 
 	// Name is the plugin name. It defaults to [DefaultName].
@@ -179,26 +190,30 @@ type Config struct {
 }
 
 // New returns a plugin whose AfterToolCallback clips tool results as cfg
-// describes. An error that a tool returns stays an error: if its text is too
-// long, the callback returns one that wraps it and has the text clipped.
+// describes. A clipped result holds what its JSON decodes to, so an int in it
+// becomes a float64 or a json.Number, and a struct a map. An error that a tool
+// returns stays an error: if its text is too long, the callback returns one that
+// wraps it and has the text clipped.
 //
 // A result with more fields than there is room for is replaced with a preview.
-// The preview has the result's length under "original_chars", its status and
-// error fields if they are short, and under "output" its JSON as text, cut as
-// cfg.Strategy says. A list item with that many fields becomes such a text too.
+// The preview has true under "clipped", the length of the result's JSON under
+// "original_chars", and under "output" that JSON as text, cut as cfg.Strategy
+// says. It keeps the result's status, error, error_message, isError and is_error
+// if they take at most 256 characters each and fit. A list item with too many
+// fields becomes such a text too, if there is room for 100 characters of it.
 //
 // New returns an error if cfg.MaxChars is negative, cfg.Strategy is not one of
 // this package's, or cfg.HeadRatio is out of range. The plugin is safe for
 // concurrent use.
 func New(cfg Config) (*plugin.Plugin, error) {
 	cfg.MaxChars = cmp.Or(cfg.MaxChars, 20_000)
-	cfg.Strategy = cmp.Or(cfg.Strategy, HeadTail)
+	cfg.Strategy = cmp.Or(cfg.Strategy, StrategyHeadTail)
 	cfg.HeadRatio = cmp.Or(cfg.HeadRatio, 0.5)
 	cfg.MaxArtifactBytes = cmp.Or(cfg.MaxArtifactBytes, 20<<20)
 	if cfg.MaxChars < 0 {
 		return nil, fmt.Errorf("tooloutputclipping: Config.MaxChars is negative: %d", cfg.MaxChars)
 	}
-	if !slices.Contains([]Strategy{HeadTail, Head, Tail}, cfg.Strategy) {
+	if !slices.Contains([]Strategy{StrategyHeadTail, StrategyHead, StrategyTail}, cfg.Strategy) {
 		return nil, fmt.Errorf("tooloutputclipping: Config.Strategy is unknown: %q", cfg.Strategy)
 	}
 	if cfg.HeadRatio <= 0 || cfg.HeadRatio >= 1 || math.IsNaN(cfg.HeadRatio) {
@@ -208,11 +223,7 @@ func New(cfg Config) (*plugin.Plugin, error) {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	cfg.ToolNames = slices.Clone(cfg.ToolNames)
-	// The flow makes the agent's structured answer from the result of
-	// set_model_response, which adk-python keeps apart in the event's actions,
-	// and load_artifacts finds the names to load in its own result. adk-python
-	// excludes load_artifacts too, but only when it saves artifacts.
-	cfg.ExcludedToolNames = append(slices.Clone(cfg.ExcludedToolNames), "set_model_response", "load_artifacts")
+	cfg.ExcludedToolNames = slices.Clone(cfg.ExcludedToolNames)
 
 	c := clipper(cfg)
 	return plugin.New(plugin.Config{Name: cmp.Or(cfg.Name, DefaultName), AfterToolCallback: c.afterTool})
@@ -225,18 +236,28 @@ func (c *clipper) afterTool(ctx agent.Context, t tool.Tool, _, result map[string
 	if slices.Contains(c.ExcludedToolNames, t.Name()) || len(c.ToolNames) > 0 && !slices.Contains(c.ToolNames, t.Name()) {
 		return nil, nil
 	}
+	if err == nil && (t.Name() == "set_model_response" || t.Name() == "load_artifacts") {
+		// The flow makes the agent's structured answer from the result of
+		// set_model_response, which adk-python keeps apart in the event's
+		// actions, and load_artifacts finds the names to load in its own
+		// result. adk-python excludes load_artifacts too, but only when it
+		// saves artifacts and tool_names does not have it. The result that an
+		// on-tool-error callback gives for a rejected answer looks the same
+		// here, so it stays whole too.
+		return nil, nil
+	}
 	if err != nil {
 		// adk-python does not run this callback for a tool that raised. But it
-		// clips the error result of an MCP tool, which ADK Go's mcptoolset
-		// returns as an error.
+		// clips the error results of MCP tools and of set_model_response, which
+		// are errors in ADK Go.
 		text, _ := toolinternal.ModelErrorText(t.Name(), err)
 		result = map[string]any{"error": text}
 	}
 	full, jsonErr := encodeJSON(result)
 	if jsonErr != nil {
 		// JSON cannot hold every Go value, such as NaN or a channel. adk-python
-		// writes those as text and clips the result. Here it is up to the flow
-		// what becomes of it.
+		// writes NaN as it is and other values as text, which encoding/json
+		// cannot. So the result goes on as it would without the plugin.
 		return nil, nil
 	}
 	if utf8.RuneCountInString(full) <= c.MaxChars {
@@ -246,8 +267,9 @@ func (c *clipper) afterTool(ctx agent.Context, t tool.Tool, _, result map[string
 	reference := c.saveArtifact(ctx, t.Name(), full)
 	if text, ok := result["error"].(string); ok && len(result) == 1 {
 		// This is how ADK gives the model a failed call, and
-		// model/anthropicmodel takes it for one only without other fields. In
-		// adk-python they do not matter.
+		// model/anthropicmodel takes it for one only without other fields.
+		// adk-python's Claude adapter goes by isError and is_error alone, so its
+		// plugin can add fields.
 		text = c.clipError(text, reference)
 		if err != nil {
 			// The error.type in telemetry stays that of the tool's error.
@@ -257,7 +279,7 @@ func (c *clipper) afterTool(ctx agent.Context, t tool.Tool, _, result map[string
 	}
 	limit := c.MaxChars
 	if reference != nil {
-		limit -= jsonLen(reference) - 1 // its braces go, and a comma comes
+		limit -= jsonLen(reference) - 1 // merged in, it needs a comma but no braces
 	}
 	// A result can hold any Go value. What its JSON decodes to holds only
 	// maps, slices, strings and values that are not worth cutting, and none of
@@ -266,6 +288,11 @@ func (c *clipper) afterTool(ctx agent.Context, t tool.Tool, _, result map[string
 	if decodeErr == nil { // encoding/json does not read all it writes, such as 1e999
 		if clipped, chars := c.clipMap(measure(decoded).fields, limit); chars <= limit {
 			maps.Copy(clipped, reference)
+			if e, ok := result["error"].(error); ok && jsonLen(e) == jsonLen(clipped["error"]) {
+				// The flow records a Go error here as that of the call, and its
+				// JSON is often just {}. If that was too long, it stays clipped.
+				clipped["error"] = e
+			}
 			return clipped, nil
 		}
 	}
@@ -346,6 +373,8 @@ func (c *clipper) clip(m measured, limit int) (value any, chars int) {
 // clipMap cuts the values of a map. It goes from the smallest value to the
 // largest and offers each an equal share of the room that is left, so short
 // values stay whole and long ones use what the short ones do not need.
+// adk-python takes values that are longer than limit in the order of the map,
+// which a Go map does not have, and counts a comma after the last one too.
 func (c *clipper) clipMap(fields map[string]measured, limit int) (map[string]any, int) {
 	left := limit - 1 - len(fields) // the braces and the commas
 	for k := range fields {
@@ -372,8 +401,8 @@ func (c *clipper) clipList(items []measured, limit int) ([]any, int) {
 	itemLimit := limit - 2 // the brackets
 	if len(items) > 1 {
 		// Half of what the marker leaves, so that a long item at each end fits.
-		// adk-python allows an item half of limit, and then the second one
-		// never fits.
+		// adk-python allows an item half of limit, and then a second long string
+		// does not fit.
 		itemLimit = (limit - 4 - jsonLen(marker(len(items)))) / 2
 	}
 
@@ -407,10 +436,11 @@ func (c *clipper) clipList(items []measured, limit int) ([]any, int) {
 		chars += item.chars + 1
 		return true
 	}
-	headOpen, tailOpen := c.Strategy != Tail, c.Strategy != Head
+	headOpen, tailOpen := c.Strategy != StrategyTail, c.Strategy != StrategyHead
 	for len(head)+len(tail) < len(items) && (headOpen || tailOpen) {
-		wantHead, _ := c.split(len(head) + len(tail) + 1)
-		if headOpen && (wantHead > len(head) || !tailOpen) {
+		kept := len(head) + len(tail)
+		wantHead := kept == 0 || float64(len(head))/float64(kept) < c.HeadRatio
+		if headOpen && (wantHead || !tailOpen) {
 			headOpen = take(&head, len(head))
 		} else {
 			tailOpen = take(&tail, len(items)-1-len(tail))
@@ -441,28 +471,20 @@ func (c *clipper) clipString(s string, limit int) string {
 		marker = func(int) string { return short }
 	}
 	cut := func(kept int) string {
-		head, tail := c.split(kept)
-		return firstRunes(s, head) + marker(kept) + lastRunes(s, tail)
+		head := kept
+		switch c.Strategy {
+		case StrategyTail:
+			head = 0
+		case StrategyHeadTail:
+			head = min(max(int(float64(kept)*c.HeadRatio), 1), kept)
+		}
+		return firstRunes(s, head) + marker(kept) + lastRunes(s, kept-head)
 	}
 	// Search for the first number of characters that is one too many. Each
 	// takes at least one, so there is no need to look beyond limit.
 	return cut(sort.Search(min(total, limit), func(i int) bool {
 		return jsonLen(cut(i+1)) > limit
 	}))
-}
-
-// split divides the number of characters or items to keep between the two
-// ends.
-func (c *clipper) split(kept int) (head, tail int) {
-	switch c.Strategy {
-	case Head:
-		head = kept
-	case Tail:
-		head = 0
-	default:
-		head = min(max(int(float64(kept)*c.HeadRatio), 1), kept)
-	}
-	return head, kept - head
 }
 
 // preview returns what replaces a result that is still too long with all of
@@ -480,6 +502,7 @@ func (c *clipper) preview(result map[string]any, full string, reference map[stri
 			continue
 		}
 		out[k] = v
+		// adk-python leaves room for two characters of output, and not for a marker.
 		if jsonLen(out)+len(outputField+`"..."`) > c.MaxChars {
 			delete(out, k)
 		}
@@ -507,10 +530,13 @@ func (c *clipper) saveArtifact(ctx agent.Context, toolName, full string) map[str
 		// turns into text for the model. ADK Go's load_artifacts gives the
 		// model the part as it was saved, so it has to be text already.
 		if _, saveErr := artifacts.Save(ctx, name, genai.NewPartFromText(full)); saveErr != nil {
+			for errors.Unwrap(saveErr) != nil {
+				saveErr = errors.Unwrap(saveErr)
+			}
 			// A service can write the path of the artifact into its error, and
 			// that has the IDs of the user and the session. loadartifactstool
-			// keeps the text of such errors from the model in the same way.
-			err = fmt.Errorf("artifact service error of type %T", innermost(saveErr))
+			// keeps such texts from the model for the same reason.
+			err = fmt.Errorf("artifact service error of type %T", saveErr)
 		}
 	}
 	if err != nil {
@@ -524,13 +550,6 @@ func (c *clipper) saveArtifact(ctx agent.Context, toolName, full string) map[str
 		"_clipped_artifact": name,
 		"_clipped_hint":     fmt.Sprintf("Full output saved to artifact '%s'. Use an artifact tool to inspect it if needed.", name),
 	}
-}
-
-func innermost(err error) error {
-	for errors.Unwrap(err) != nil {
-		err = errors.Unwrap(err)
-	}
-	return err
 }
 
 var unsafeInFileName = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)
